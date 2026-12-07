@@ -10,14 +10,15 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/go-git/go-billy/v6"
-	"github.com/go-git/go-billy/v6/osfs"
-	"github.com/go-git/go-billy/v6/util"
 
 	"github.com/go-git/go-git/v6/config"
+	"github.com/go-git/go-git/v6/internal/pathutil"
+	"github.com/go-git/go-git/v6/internal/sync"
 	giturl "github.com/go-git/go-git/v6/internal/url"
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/filemode"
@@ -28,7 +29,6 @@ import (
 	"github.com/go-git/go-git/v6/utils/convert"
 	"github.com/go-git/go-git/v6/utils/ioutil"
 	"github.com/go-git/go-git/v6/utils/merkletrie"
-	"github.com/go-git/go-git/v6/utils/sync"
 	"github.com/go-git/go-git/v6/utils/trace"
 )
 
@@ -63,32 +63,17 @@ type Worktree struct {
 }
 
 // Filesystem returns the underlying filesystem for the worktree.
+// It bypasses the worktree wrapper's reserved-path and leading-symlink checks.
+//
+// PlainInit and PlainOpen use a filesystem bound to the worktree root, but
+// root containment does not protect an in-root .git directory from direct
+// writes or writes through an in-root symlink. Caller-supplied filesystems
+// provide their own containment guarantees, which may be none.
+//
+// Use Checkout or Reset to materialize tree contents with worktree path
+// validation and blocking-symlink handling.
 func (w *Worktree) Filesystem() billy.Filesystem {
 	return w.filesystem.Filesystem
-}
-
-// reusableRootFS returns a worktree filesystem to use for a single bulk
-// checkout/reset. When the worktree lives on an OS-backed billy filesystem,
-// it opens one *os.Root for the whole operation and wraps it in the same
-// validating worktreeFilesystem, so each file is opened relative to a
-// reused directory instead of opening and closing a fresh root per call.
-// It falls back to the default filesystem when that is not possible.
-func (w *Worktree) reusableRootFS() (*worktreeFilesystem, func()) {
-	bos, ok := w.filesystem.Filesystem.(*osfs.BoundOS)
-	if !ok {
-		return w.filesystem, func() {}
-	}
-	root, err := os.OpenRoot(bos.Root())
-	if err != nil {
-		return w.filesystem, func() {}
-	}
-	rfs, err := osfs.FromRoot(root)
-	if err != nil {
-		_ = root.Close()
-		return w.filesystem, func() {}
-	}
-	return newWorktreeFilesystem(rfs, w.filesystem.protectNTFS, w.filesystem.protectHFS),
-		func() { _ = root.Close() }
 }
 
 // Pull incorporates changes from a remote repository into the current branch.
@@ -175,14 +160,16 @@ func (w *Worktree) PullContext(ctx context.Context, o *PullOptions) error {
 		return err
 	}
 
-	if err := w.updateHEAD(ref.Hash()); err != nil {
-		return err
-	}
-
-	if err := w.Reset(&ResetOptions{
+	if err := w.reset(&ResetOptions{
 		Mode:   MergeReset,
 		Commit: ref.Hash(),
 	}); err != nil {
+		return err
+	}
+
+	// Publish the fetched commit only after the reset succeeds. updateHEAD
+	// also creates the current branch when pulling into an unborn HEAD.
+	if err := w.updateHEAD(ref.Hash()); err != nil {
 		return err
 	}
 
@@ -219,7 +206,7 @@ func (w *Worktree) Checkout(opts *CheckoutOptions) error {
 	}
 
 	if opts.Create {
-		if err := w.createBranch(opts); err != nil {
+		if err := w.validateNewBranch(opts); err != nil {
 			return err
 		}
 	}
@@ -240,30 +227,47 @@ func (w *Worktree) Checkout(opts *CheckoutOptions) error {
 		ro.Mode = SoftReset
 	}
 
-	if !opts.Hash.IsZero() && !opts.Create {
-		err = w.setHEADToCommit(opts.Hash)
-	} else {
-		err = w.setHEADToBranch(opts.Branch, c)
-	}
-
-	if err != nil {
+	if err := w.reset(ro); err != nil {
 		return err
 	}
 
-	return w.Reset(ro)
+	// A failed tree read must not switch HEAD or create a branch. Resetting
+	// through the current HEAD would also move the branch we are leaving.
+	if opts.Create {
+		// The reset can take long enough for another process to create the
+		// branch. There is no create-only write, so check once more to narrow
+		// the window before overwriting it.
+		if err := w.checkBranchAbsent(opts.Branch); err != nil {
+			return err
+		}
+		if err := w.r.Storer.SetReference(plumbing.NewHashReference(opts.Branch, c)); err != nil {
+			return err
+		}
+	}
+	if !opts.Hash.IsZero() && !opts.Create {
+		return w.setHEADToCommit(c)
+	}
+	return w.setHEADToBranch(opts.Branch, c)
 }
 
-func (w *Worktree) createBranch(opts *CheckoutOptions) error {
-	if err := opts.Branch.Validate(); err != nil {
+func (w *Worktree) validateNewBranch(opts *CheckoutOptions) error {
+	// Git applies its branch-name rules to the shorthand a user types, so
+	// recover the shorthand before checking a name that is one. A name that is
+	// not under refs/heads/ gets the reference-name rules alone: handing it to
+	// ValidateBranchName would splice a second "refs/heads/" in front and
+	// judge that instead, which accepts the one-level spellings Validate
+	// exists to refuse. That arm is not a second gate — "HEAD" reaches it and
+	// passes, because Validate carves HEAD out; what stops it is the existing-
+	// reference check below.
+	if name, ok := strings.CutPrefix(opts.Branch.String(), plumbing.RefHeadPrefix); ok {
+		if err := plumbing.ValidateBranchName(name); err != nil {
+			return err
+		}
+	} else if err := opts.Branch.Validate(); err != nil {
 		return err
 	}
 
-	_, err := w.r.Storer.Reference(opts.Branch)
-	if err == nil {
-		return fmt.Errorf("a branch named %q already exists", opts.Branch)
-	}
-
-	if !errors.Is(err, plumbing.ErrReferenceNotFound) {
+	if err := w.checkBranchAbsent(opts.Branch); err != nil {
 		return err
 	}
 
@@ -276,9 +280,18 @@ func (w *Worktree) createBranch(opts *CheckoutOptions) error {
 		opts.Hash = ref.Hash()
 	}
 
-	return w.r.Storer.SetReference(
-		plumbing.NewHashReference(opts.Branch, opts.Hash),
-	)
+	return nil
+}
+
+func (w *Worktree) checkBranchAbsent(name plumbing.ReferenceName) error {
+	_, err := w.r.Storer.Reference(name)
+	if err == nil {
+		return fmt.Errorf("a branch named %q already exists", name)
+	}
+	if !errors.Is(err, plumbing.ErrReferenceNotFound) {
+		return err
+	}
+	return nil
 }
 
 func (w *Worktree) getCommitFromCheckoutOptions(opts *CheckoutOptions) (plumbing.Hash, error) {
@@ -334,6 +347,15 @@ func (w *Worktree) setHEADToBranch(branch plumbing.ReferenceName, commit plumbin
 
 // Reset the worktree to a specified state.
 func (w *Worktree) Reset(opts *ResetOptions) error {
+	if err := w.reset(opts); err != nil {
+		return err
+	}
+	return w.setHEADCommit(opts.Commit)
+}
+
+// reset updates the index and worktree without changing references. Checkout
+// switches HEAD afterward; Reset and Pull move the current branch afterward.
+func (w *Worktree) reset(opts *ResetOptions) error {
 	if trace.Performance.Enabled() {
 		start := time.Now()
 		defer func() {
@@ -362,7 +384,7 @@ func (w *Worktree) Reset(opts *ResetOptions) error {
 	}
 
 	if opts.Mode == SoftReset {
-		return w.setHEADCommit(opts.Commit)
+		return nil
 	}
 
 	t, err := w.r.getTreeFromCommitHash(opts.Commit)
@@ -376,48 +398,73 @@ func (w *Worktree) Reset(opts *ResetOptions) error {
 		}
 	}
 
-	// For HardReset and KeepReset, capture the current HEAD tree before
-	// resetting HEAD. resetWorktreeToTree will diff prevTree→t and apply only
-	// those changes to the worktree. Since the diff is tree-to-tree, untracked
-	// files are invisible and are never deleted — matching real git reset --hard.
-	var prevTree *object.Tree
-	if opts.Mode == HardReset || opts.Mode == KeepReset {
-		prevTree, err = w.headTree()
+	var trackedChanges merkletrie.Changes
+	if opts.Mode == HardReset {
+		// The index identifies tracked paths even when the old HEAD tree is
+		// unreadable. Capture its diff before resetIndex replaces it, including
+		// staged additions that must be removed when absent from the target.
+		trackedChanges, err = w.diffTreeWithStaging(t, true)
 		if err != nil {
 			return err
 		}
 	}
 
 	if opts.Mode == KeepReset {
+		prevTree, err := w.headTree()
+		if err != nil {
+			return err
+		}
 		if err := w.checkKeepResetConflicts(prevTree, t, opts.SparseDirs, opts.Files); err != nil {
 			return err
 		}
+		trackedChanges, err = diffTrees(prevTree, t)
+		if err != nil {
+			return err
+		}
 	}
 
-	if err := w.setHEADCommit(opts.Commit); err != nil {
+	// Mixed resets only update the index.
+	if opts.Mode == MixedReset {
+		_, err := w.resetIndex(t, opts.SparseDirs, opts.Files, nil)
 		return err
 	}
 
-	var removedFiles []string
-	if opts.Mode == MixedReset || opts.Mode == MergeReset || opts.Mode == HardReset || opts.Mode == KeepReset {
-		if removedFiles, err = w.resetIndex(t, opts.SparseDirs, opts.Files); err != nil {
+	// Merge resets also check out the paths whose index entries changed.
+	// As for hard and keep resets below, the index is stored only once the
+	// worktree is updated.
+	if opts.Mode == MergeReset {
+		idx, changedFiles, err := w.buildResetIndex(t, opts.SparseDirs, opts.Files, nil)
+		if err != nil {
 			return err
 		}
-	}
-
-	if opts.Mode == MergeReset && len(removedFiles) > 0 {
-		if err := w.resetWorktree(cfg, t, removedFiles); err != nil {
-			return err
+		if len(changedFiles) == 0 {
+			return w.r.Storer.SetIndex(idx)
 		}
+		return w.resetWorktree(cfg, t, idx, changedFiles)
 	}
 
-	if opts.Mode == HardReset || opts.Mode == KeepReset {
-		if err := w.resetWorktreeToTree(cfg, prevTree, t, opts.Files); err != nil {
-			return err
-		}
+	// Hard and keep resets update the worktree in Git's order: the target
+	// index is built first, which validates every path it adds or changes,
+	// then the tracked paths the target drops are removed, the files the
+	// target adds or changes are written, and only then is the index
+	// stored. A target with an invalid path therefore changes nothing, and
+	// a write that fails leaves the index and HEAD as they were, so a hard
+	// reset can be run again. The tracked deletions come from the old index
+	// or HEAD tree, which the stored index still describes until the end.
+	var stagingChanges merkletrie.Changes
+	if opts.Mode == HardReset {
+		// A hard reset's tracked changes are the staging diff the index
+		// is built from, so it is not computed twice.
+		stagingChanges = trackedChanges
 	}
-
-	return nil
+	idx, _, err := w.buildResetIndex(t, opts.SparseDirs, opts.Files, stagingChanges)
+	if err != nil {
+		return err
+	}
+	if err := w.removeTrackedDeletions(trackedChanges, opts.Files); err != nil {
+		return err
+	}
+	return w.resetWorktreeToTree(cfg, t, idx, opts.Files)
 }
 
 // treeContainsDirs checks if the given tree contains all the directories.
@@ -475,17 +522,36 @@ func (w *Worktree) Restore(o *RestoreOptions) error {
 	return ErrRestoreWorktreeOnlyNotSupported
 }
 
-func (w *Worktree) resetIndex(t *object.Tree, dirs, files []string) ([]string, error) {
-	idx, err := w.r.Storer.Index()
+// resetIndex resets the index to t. changes is the diff of t against the
+// index, as diffTreeWithStaging(t, true) returns it, or nil to compute it.
+func (w *Worktree) resetIndex(t *object.Tree, dirs, files []string, changes merkletrie.Changes) ([]string, error) {
+	idx, removedFiles, err := w.buildResetIndex(t, dirs, files, changes)
 	if err != nil {
 		return nil, err
 	}
+	return removedFiles, w.r.Storer.SetIndex(idx)
+}
+
+// buildResetIndex returns the index reset to t, without storing it, and the
+// paths it changed. Every path it adds or changes is looked up in t, which
+// validates it, so a target that names an invalid path fails here, before
+// anything is written.
+func (w *Worktree) buildResetIndex(t *object.Tree, dirs, files []string, changes merkletrie.Changes) (*index.Index, []string, error) {
+	stored, err := w.r.Storer.Index()
+	if err != nil {
+		return nil, nil, err
+	}
+	// Some storages hand out the index they store, so it is copied: a reset
+	// that fails before storing its index must leave the stored one as it
+	// was.
+	idx := copyIndex(stored)
 
 	b := newIndexBuilder(idx)
 
-	changes, err := w.diffTreeWithStaging(t, true)
-	if err != nil {
-		return nil, err
+	if changes == nil {
+		if changes, err = w.diffTreeWithStaging(t, true); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	removedFiles := make([]string, 0, len(changes))
@@ -493,7 +559,7 @@ func (w *Worktree) resetIndex(t *object.Tree, dirs, files []string) ([]string, e
 	for _, ch := range changes {
 		a, err := ch.Action()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		var name string
@@ -504,7 +570,7 @@ func (w *Worktree) resetIndex(t *object.Tree, dirs, files []string) ([]string, e
 			name = ch.To.String()
 			e, err = t.FindEntry(name)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		case merkletrie.Delete:
 			name = ch.From.String()
@@ -536,7 +602,19 @@ func (w *Worktree) resetIndex(t *object.Tree, dirs, files []string) ([]string, e
 		idx.SkipUnless(dirs)
 	}
 
-	return removedFiles, w.r.Storer.SetIndex(idx)
+	return idx, removedFiles, nil
+}
+
+// copyIndex returns a copy of idx whose entries can be changed without
+// changing those of idx.
+func copyIndex(idx *index.Index) *index.Index {
+	c := *idx
+	c.Entries = make([]*index.Entry, len(idx.Entries))
+	for i, e := range idx.Entries {
+		ec := *e
+		c.Entries[i] = &ec
+	}
+	return &c
 }
 
 // inFiles checks if the given file is in the list of files. The incoming filepaths in files should be cleaned before calling this function.
@@ -670,37 +748,30 @@ func (w *Worktree) checkKeepResetConflicts(fromTree, toTree *object.Tree, sparse
 	return nil
 }
 
-// resetWorktreeToTree updates the worktree to match toTree, mirroring
-// real git reset --hard / checkout -f:
+// removeTrackedDeletions removes from the worktree the tracked paths that
+// changes deletes, restricted to files when it is not empty. Each is removed
+// as a single entry: a directory that is not empty is left in place. changes
+// must be computed before resetting the index: HardReset compares the old
+// index with the target tree; KeepReset compares the old HEAD tree with it.
 //
-//  1. Tree-to-tree diff (fromTree→toTree): remove files that were tracked in
-//     fromTree but deleted in toTree. Because the diff is purely object-graph,
-//     untracked files never appear and are never deleted.
+// The removal is selected by the mode of the entry being removed, as Git
+// takes it from the index entry it unlinks[1]: the stored index's entry, which
+// still describes the old state, or unknownMode for a path it lacks. For a
+// conflict that is its lowest stage, the one Git's reset keeps when it drops
+// an unmerged path to stage 0[2].
 //
-//  2. New-index-to-worktree diff: write files that are in the new index but
-//     absent or different on disk. For Delete actions (file on disk, but absent
-//     from the index): the file is truly untracked and is preserved.
-//     (SkipWorktree entries are invisible to the merkletrie diff; they are
-//     handled in step 3.)
-//
-//  3. Remove SkipWorktree files from disk: diffStagingWithWorktree never
-//     surfaces SkipWorktree-flagged entries as Delete actions because the
-//     merkletrie marks them skip=true. Mirror git's behaviour: any tracked
-//     file with SkipWorktree=true must not exist in the worktree.
-//
-// files optionally restricts the operation to a specific subset of paths.
-func (w *Worktree) resetWorktreeToTree(cfg *config.Config, fromTree, toTree *object.Tree, files []string) error {
+// [1]: https://github.com/git/git/blob/v2.54.0/entry.c#L595-L613
+// [2]: https://github.com/git/git/blob/v2.54.0/read-cache.c#L3403-L3430
+func (w *Worktree) removeTrackedDeletions(changes merkletrie.Changes, files []string) error {
 	filesMap := buildFilePathMap(files)
 
 	fs, closeFS := w.reusableRootFS()
 	defer closeFS()
 
-	// Step 1: delete files removed from the tracked tree.
-	treeChanges, err := diffTrees(fromTree, toTree)
-	if err != nil {
-		return err
-	}
-	for _, ch := range treeChanges {
+	// The stored index's entries, by name, read on the first deletion. A
+	// lookup per deletion in the index itself would scan its entries.
+	var entries map[string]*index.Entry
+	for _, ch := range changes {
 		a, err := ch.Action()
 		if err != nil {
 			return err
@@ -712,10 +783,52 @@ func (w *Worktree) resetWorktreeToTree(cfg *config.Config, fromTree, toTree *obj
 		if len(files) > 0 && !inFiles(filesMap, name) {
 			continue
 		}
-		if err := rmFileAndDirsIfEmpty(fs, name); err != nil {
+		if entries == nil {
+			entries, err = w.storedEntries()
+			if err != nil {
+				return err
+			}
+		}
+		mode := unknownMode
+		if e, ok := entries[name]; ok {
+			mode = e.Mode
+		}
+		if err := rmEntryAndDirsIfEmpty(fs, name, mode); err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+// storedEntries returns the stored index's entries by name. A path with several
+// stages maps to its lowest, the one Git keeps when it drops an unmerged path
+// to stage 0.
+func (w *Worktree) storedEntries() (map[string]*index.Entry, error) {
+	idx, err := w.r.Storer.Index()
+	if err != nil {
+		return nil, err
+	}
+	entries := make(map[string]*index.Entry, len(idx.Entries))
+	for _, e := range idx.Entries {
+		if seen, ok := entries[e.Name]; !ok || e.Stage < seen.Stage {
+			entries[e.Name] = e
+		}
+	}
+	return entries, nil
+}
+
+// resetWorktreeToTree writes the contents of idx, the index a reset built
+// for toTree, to the worktree, after removeTrackedDeletions has removed what
+// the target drops, and then stores idx.
+//
+// Untracked paths absent from the target are preserved. SkipWorktree entries
+// are removed separately because they are excluded from the worktree diff.
+// A nonempty files slice restricts updates to the selected paths.
+func (w *Worktree) resetWorktreeToTree(cfg *config.Config, toTree *object.Tree, idx *index.Index, files []string) error {
+	filesMap := buildFilePathMap(files)
+
+	fs, closeFS := w.reusableRootFS()
+	defer closeFS()
 
 	// Step 2: write files that are in the new index but missing or stale
 	// in the worktree. We use diffStagingWithWorktree(reverse=true) which
@@ -725,20 +838,16 @@ func (w *Worktree) resetWorktreeToTree(cfg *config.Config, fromTree, toTree *obj
 	// they are cleaned up in step 3 below.
 	//
 	// excludeIgnoredChanges=true engages the filesystem walker's
-	// IgnoreMatcher so untracked entries inside gitignored directories are
+	// IgnoreScope so untracked entries inside gitignored directories are
 	// pruned at enumeration time rather than walked and then dropped as
 	// Delete actions. The observable result is unchanged because Delete
 	// actions are skipped by the loop below; the matcher only avoids the
 	// pointless lstat of every file under directories like node_modules.
-	worktreeChanges, err := w.diffStagingWithWorktree(cfg, true, true)
+	worktreeChanges, err := w.diffIndexWithWorktree(cfg, idx, true, true)
 	if err != nil {
 		return err
 	}
 
-	idx, err := w.r.Storer.Index()
-	if err != nil {
-		return err
-	}
 	b := newIndexBuilder(idx)
 
 	for _, ch := range worktreeChanges {
@@ -762,7 +871,7 @@ func (w *Worktree) resetWorktreeToTree(cfg *config.Config, fromTree, toTree *obj
 			}
 		}
 
-		if err := w.checkoutChange(cfg, fs, ch, toTree, b); err != nil {
+		if err := w.checkoutChange(cfg, fs, ch, toTree, b, unknownMode); err != nil {
 			return err
 		}
 	}
@@ -781,7 +890,7 @@ func (w *Worktree) resetWorktreeToTree(cfg *config.Config, fromTree, toTree *obj
 		if _, statErr := fs.Lstat(e.Name); os.IsNotExist(statErr) {
 			continue
 		}
-		if err := rmFileAndDirsIfEmpty(fs, e.Name); err != nil {
+		if err := rmEntryAndDirsIfEmpty(fs, e.Name, e.Mode); err != nil {
 			return err
 		}
 	}
@@ -790,30 +899,28 @@ func (w *Worktree) resetWorktreeToTree(cfg *config.Config, fromTree, toTree *obj
 	return w.r.Storer.SetIndex(idx)
 }
 
-// resetWorktree updates the worktree to match the staging area.
-// files restricts the operation to the named paths; nil means all files.
+// resetWorktree updates the worktree to match idx, the index a merge reset
+// built, and then stores idx. files restricts the operation to the named
+// paths; nil means all files.
 //
 // excludeIgnoredChanges is intentionally false here. The caller is
-// MergeReset, and files contains paths that were just removed from the
-// index by resetIndex. A tracked-but-gitignored path that was removed
+// MergeReset, and files contains paths that buildResetIndex just changed
+// in idx. A tracked-but-gitignored path that was removed
 // from the index in this same Reset is no longer in idxMap, so the
-// noder's IgnoreMatcher would prune it from the walk and the Delete
+// noder's IgnoreScope would prune it from the walk and the Delete
 // action needed to remove it from disk would never be emitted.
-func (w *Worktree) resetWorktree(cfg *config.Config, t *object.Tree, files []string) error {
-	changes, err := w.diffStagingWithWorktree(cfg, true, false)
+func (w *Worktree) resetWorktree(cfg *config.Config, t *object.Tree, idx *index.Index, files []string) error {
+	changes, err := w.diffIndexWithWorktree(cfg, idx, true, false)
 	if err != nil {
 		return err
 	}
 
-	idx, err := w.r.Storer.Index()
-	if err != nil {
-		return err
-	}
 	b := newIndexBuilder(idx)
 
 	fs, closeFS := w.reusableRootFS()
 	defer closeFS()
 
+	var entries map[string]*index.Entry
 	filesMap := buildFilePathMap(files)
 	for _, ch := range changes {
 		if len(files) > 0 {
@@ -834,7 +941,20 @@ func (w *Worktree) resetWorktree(cfg *config.Config, t *object.Tree, files []str
 			}
 		}
 
-		if err := w.checkoutChange(cfg, fs, ch, t, b); err != nil {
+		removedMode := unknownMode
+		if a, err := ch.Action(); err == nil && a == merkletrie.Delete {
+			if entries == nil {
+				entries, err = w.storedEntries()
+				if err != nil {
+					return err
+				}
+			}
+			if e, ok := entries[ch.From.String()]; ok {
+				removedMode = e.Mode
+			}
+		}
+
+		if err := w.checkoutChange(cfg, fs, ch, t, b, removedMode); err != nil {
 			return err
 		}
 	}
@@ -843,7 +963,7 @@ func (w *Worktree) resetWorktree(cfg *config.Config, t *object.Tree, files []str
 	return w.r.Storer.SetIndex(idx)
 }
 
-func (w *Worktree) checkoutChange(cfg *config.Config, fs *worktreeFilesystem, ch merkletrie.Change, t *object.Tree, idx *indexBuilder) error {
+func (w *Worktree) checkoutChange(cfg *config.Config, fs *worktreeFilesystem, ch merkletrie.Change, t *object.Tree, idx *indexBuilder, removedMode filemode.FileMode) error {
 	a, err := ch.Action()
 	if err != nil {
 		return err
@@ -866,15 +986,15 @@ func (w *Worktree) checkoutChange(cfg *config.Config, fs *worktreeFilesystem, ch
 
 		isSubmodule = e.Mode == filemode.Submodule
 	case merkletrie.Delete:
-		// checkoutChange.Delete is only reached from resetWorktree's
-		// filesystem-vs-index merkletrie diff (resetWorktreeToTree's
-		// tree-derived deletes call rmFileAndDirsIfEmpty directly).
-		// The path source is therefore the local worktree filesystem,
-		// where the tolerant worktreeFilesystem wrapper is the right
-		// fit: we want to be able to clean up legitimately-tracked
-		// shapes like "submodule/.git" rather than abort the whole
-		// reset on a single weird untracked file.
-		return rmFileAndDirsIfEmpty(fs, ch.From.String())
+		// These names come from the filesystem-vs-index diff. Apply the
+		// configured worktree gate. Tree-derived deletes use the same
+		// helper in resetWorktreeToTree.
+		//
+		// resetWorktree is the only caller that reaches this, for a merge
+		// reset, and passes the stored index entry's mode. A file standing at
+		// an uninitialised submodule's gitlink hashes as the gitlink, so the
+		// reset is not refused for it and the mode keeps it.
+		return rmEntryAndDirsIfEmpty(fs, ch.From.String(), removedMode)
 	}
 
 	if isSubmodule {
@@ -993,11 +1113,12 @@ func (w *Worktree) checkoutChangeRegularFile(cfg *config.Config,
 			return err
 		}
 
-		if err := w.checkoutFile(cfg, fs, f); err != nil {
+		fi, err := w.checkoutFile(cfg, fs, f)
+		if err != nil {
 			return err
 		}
 
-		return w.addIndexFromFile(fs, name, e.Hash, idx)
+		return w.addIndexFromFile(name, e.Hash, fi, idx)
 	}
 
 	return nil
@@ -1027,13 +1148,13 @@ func (w *Worktree) clearBlockingSymlinks(fs *worktreeFilesystem, name string) er
 	}
 	// Leading components, shallowest-first: removing the shallowest symlink
 	// invalidates every component beneath it, so a single removal is enough.
-	for i := len(dirs) - 1; i >= 0; i-- {
-		fi, err := fs.Lstat(dirs[i])
+	for _, dir := range slices.Backward(dirs) {
+		fi, err := fs.Lstat(dir)
 		if err != nil {
 			continue
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
-			return fs.Remove(dirs[i])
+			return fs.Remove(dir)
 		}
 	}
 	// Final component: an existing symlink here would be followed by the
@@ -1044,18 +1165,18 @@ func (w *Worktree) clearBlockingSymlinks(fs *worktreeFilesystem, name string) er
 	return nil
 }
 
-func (w *Worktree) checkoutFile(cfg *config.Config, fs *worktreeFilesystem, f *object.File) (err error) {
+func (w *Worktree) checkoutFile(cfg *config.Config, fs *worktreeFilesystem, f *object.File) (fi os.FileInfo, err error) {
 	// checkoutFile is the materialisation boundary for tracked entries.
 	// Remove any blocking symlink first so the subsequent OpenFile or
 	// Symlink call writes the entry itself instead of following a planted
 	// final-component link in the underlying filesystem.
 	if err := w.clearBlockingSymlinks(fs, f.Name); err != nil {
-		return err
+		return nil, err
 	}
 
 	mode, err := f.Mode.ToOSFileMode()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	if mode&os.ModeSymlink != 0 {
@@ -1064,11 +1185,16 @@ func (w *Worktree) checkoutFile(cfg *config.Config, fs *worktreeFilesystem, f *o
 
 	dstFile, err := fs.OpenFile(f.Name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode.Perm())
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer ioutil.CheckClose(dstFile, &err)
 
-	return w.copyObjectToWorktree(cfg, f, dstFile)
+	if err := w.copyObjectToWorktree(cfg, f, dstFile); err != nil {
+		return nil, err
+	}
+
+	fi, err = dstFile.Stat()
+	return fi, err
 }
 
 func (w *Worktree) copyObjectToWorktree(cfg *config.Config, object *object.File, file billy.File) (err error) {
@@ -1105,7 +1231,7 @@ func (w *Worktree) copyObjectToWorktree(cfg *config.Config, object *object.File,
 	return err
 }
 
-func (w *Worktree) checkoutFileSymlink(fs *worktreeFilesystem, f *object.File) (err error) {
+func (w *Worktree) checkoutFileSymlink(fs *worktreeFilesystem, f *object.File) (fi os.FileInfo, err error) {
 	// .gitmodules symlink rejection (and its NTFS / HFS variants) is
 	// enforced by the worktreeFilesystem wrapper's Symlink method via
 	// validSymlinkName. See https://github.com/git/git/commit/10ecfa7
@@ -1113,14 +1239,14 @@ func (w *Worktree) checkoutFileSymlink(fs *worktreeFilesystem, f *object.File) (
 
 	from, err := f.Reader()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	defer ioutil.CheckClose(from, &err)
 
 	bytes, err := io.ReadAll(from)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	err = fs.Symlink(string(bytes), f.Name)
@@ -1132,15 +1258,19 @@ func (w *Worktree) checkoutFileSymlink(fs *worktreeFilesystem, f *object.File) (
 
 		to, err := fs.OpenFile(f.Name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode.Perm())
 		if err != nil {
-			return err
+			return nil, err
 		}
 
 		defer ioutil.CheckClose(to, &err)
 
-		_, err = to.Write(bytes)
-		return err
+		if _, err = to.Write(bytes); err != nil {
+			return nil, err
+		}
+	} else if err != nil {
+		return nil, err
 	}
-	return err
+
+	return fs.Lstat(f.Name)
 }
 
 func (w *Worktree) addIndexFromTreeEntry(name string, f *object.TreeEntry, idx *indexBuilder) error {
@@ -1153,12 +1283,8 @@ func (w *Worktree) addIndexFromTreeEntry(name string, f *object.TreeEntry, idx *
 	return nil
 }
 
-func (w *Worktree) addIndexFromFile(fs *worktreeFilesystem, name string, h plumbing.Hash, idx *indexBuilder) error {
+func (w *Worktree) addIndexFromFile(name string, h plumbing.Hash, fi os.FileInfo, idx *indexBuilder) error {
 	idx.Remove(name)
-	fi, err := fs.Lstat(name)
-	if err != nil {
-		return err
-	}
 
 	mode, err := filemode.NewFromOSFileMode(fi.Mode())
 	if err != nil {
@@ -1221,12 +1347,17 @@ func resolveModuleURL(originURL, moduleURL string) (string, error) {
 		return moduleURL, nil
 	}
 	if !giturl.MatchesScheme(originURL) && giturl.MatchesScpLike(originURL) {
-		user, host, portStr, p := giturl.FindScpLikeComponents(originURL)
-		p = path.Join(p, moduleURL)
-		if portStr != "" {
-			portStr += ":"
+		if user, host, p, ok := giturl.FindScpLikeComponents(originURL); ok {
+			p = path.Join(p, moduleURL)
+			if user != "" {
+				user += "@"
+			}
+			// The SCP-like form has no port: everything after the
+			// first `:` is the path, so it is rebuilt verbatim. The
+			// host keeps any brackets it was written with, which is
+			// what makes an IPv6 literal parse the same way again.
+			return fmt.Sprintf("%s%s:%s", user, host, p), nil
 		}
-		return fmt.Sprintf("%s@%s:%s%s", user, host, portStr, p), nil
 	}
 	base, err := url.Parse(originURL)
 	if err != nil {
@@ -1331,18 +1462,121 @@ func (w *Worktree) Clean(opts *CleanOptions) error {
 	if err != nil {
 		return err
 	}
-
-	root := ""
-	files, err := w.filesystem.ReadDir(root)
+	cfg, err := w.r.Config()
 	if err != nil {
 		return err
 	}
-	return w.doClean(s, opts, root, files)
+
+	// Like Status, Clean works on the names it lists, so it uses the
+	// worktree filesystem directly, and removes an untracked directory
+	// named like a .git alias, such as git~1, as Git does. Every removal
+	// still refuses a path through a symlink, as the worktree filesystem
+	// does, so a directory swapped for a link after it was listed is
+	// not followed.
+	root := ""
+	files, err := w.filesystem.walkFilesystem().ReadDir(root)
+	if err != nil {
+		return err
+	}
+
+	guard := cleanGuard{ignoreCase: cfg.Core.IgnoreCase, gitDirs: w.gitDirInfos(), fs: w.filesystem.walkFilesystem()}
+	return w.doClean(s, opts, guard, root, files)
 }
 
-func (w *Worktree) doClean(status Status, opts *CleanOptions, dir string, files []fs.DirEntry) error {
+// cleanGuard decides which listed entries Clean leaves alone because they
+// may be the repository's own Git directory.
+//
+// Git skips .git, and under core.ignorecase .git in any case [1]. With
+// core.ignorecase false, Git lists an untracked .GIT and `git clean -fd`
+// removes it, even where a case-insensitive filesystem makes it the
+// repository's own directory. Clean diverges from Git in three ways so it
+// can never remove that directory:
+//
+//   - with core.ignorecase unset, it skips .git in any case. Git's init
+//     sets the key on a case-insensitive filesystem; go-git's does not, so
+//     unset says nothing about the filesystem.
+//   - it skips any directory that is the storer's Git directory or, for a
+//     linked worktree, its common directory, compared with os.SameFile,
+//     whatever its name and the setting say. This needs a storer that
+//     exposes an operating system filesystem; on others, such as memfs,
+//     only the name rules apply.
+//   - it skips a directory named like .git in another case, or as HFS+
+//     folds it, when <dir>/.git resolves although the listing has no such
+//     entry: a case-insensitive filesystem's view of a nested repository
+//     spelled .GIT, which Git keeps.
+//
+// Status follows Git and lists such a directory's files as untracked.
+//
+// [1]: https://github.com/git/git/blob/v2.54.0/dir.c#L2439
+type cleanGuard struct {
+	ignoreCase config.OptBool
+	gitDirs    []os.FileInfo
+	fs         billy.Filesystem
+}
+
+func (g cleanGuard) skip(dir string, e fs.DirEntry, siblings []fs.DirEntry) bool {
+	name := e.Name()
+	if isGitDirName(name, g.ignoreCase.IsTrue() || !g.ignoreCase.IsSet()) {
+		return true
+	}
+	if !e.IsDir() {
+		return false
+	}
+	fi, err := e.Info()
+	if err != nil {
+		return false
+	}
+	if isGitDirName(name, true) || pathutil.IsHFSDotGit(name) {
+		if g.foldsToLiteralGit(dir, siblings) {
+			return true
+		}
+	}
+	for _, d := range g.gitDirs {
+		if os.SameFile(fi, d) {
+			return true
+		}
+	}
+	return false
+}
+
+// foldsToLiteralGit reports whether <dir>/.git exists although the listing of
+// dir has no entry of that exact name, which only a case-insensitive
+// filesystem allows. The filesystem's file information cannot be compared
+// with os.SameFile, as billy wraps it.
+func (g cleanGuard) foldsToLiteralGit(dir string, siblings []fs.DirEntry) bool {
+	if slices.ContainsFunc(siblings, func(s fs.DirEntry) bool { return s.Name() == GitDirName }) {
+		return false
+	}
+	fi, err := g.fs.Lstat(filepath.Join(dir, GitDirName))
+	return err == nil && fi.IsDir()
+}
+
+// gitDirInfos returns the file information of the storer's Git directory
+// and, for a linked worktree, of its common directory. It returns nothing
+// for a storer that does not expose a filesystem, and leaves out a
+// directory that cannot be read.
+func (w *Worktree) gitDirInfos() []os.FileInfo {
+	s, ok := w.r.Storer.(interface{ Filesystem() billy.Filesystem })
+	if !ok || s.Filesystem() == nil {
+		return nil
+	}
+	fss := []billy.Filesystem{s.Filesystem()}
+	if c, ok := s.Filesystem().(interface{ CommonFilesystem() billy.Filesystem }); ok && c.CommonFilesystem() != nil {
+		fss = append(fss, c.CommonFilesystem())
+	}
+	var infos []os.FileInfo
+	for _, fs := range fss {
+		if fi, err := fs.Stat("."); err == nil {
+			infos = append(infos, fi)
+		}
+	}
+	return infos
+}
+
+func (w *Worktree) doClean(status Status, opts *CleanOptions, guard cleanGuard, dir string, files []fs.DirEntry) error {
+	wfs := w.filesystem.walkFilesystem()
 	for _, fi := range files {
-		if fi.Name() == GitDirName {
+		if guard.skip(dir, fi, files) {
 			continue
 		}
 
@@ -1353,27 +1587,43 @@ func (w *Worktree) doClean(status Status, opts *CleanOptions, dir string, files 
 				continue
 			}
 
-			subfiles, err := w.filesystem.ReadDir(path)
+			subfiles, err := wfs.ReadDir(path)
 			if err != nil {
 				return err
 			}
-			err = w.doClean(status, opts, path, subfiles)
+			err = w.doClean(status, opts, guard, path, subfiles)
 			if err != nil {
 				return err
 			}
 		} else if status.IsUntracked(path) {
-			if err := w.filesystem.Remove(path); err != nil {
+			if err := w.filesystem.validNoLeadingSymlink(path); err != nil {
+				return err
+			}
+			if err := wfs.Remove(path); err != nil {
 				return err
 			}
 		}
 	}
 
 	if opts.Dir && dir != "" {
-		_, err := removeDirIfEmpty(w.filesystem, dir)
+		if err := w.filesystem.validNoLeadingSymlink(dir); err != nil {
+			return err
+		}
+		_, err := removeDirIfEmpty(wfs, dir)
 		return err
 	}
 
 	return nil
+}
+
+// isGitDirName reports whether a listed name is the repository's own
+// directory, which Status and Clean skip: .git, or under core.ignorecase
+// .git in any case, as Git's fspathcmp compares it.
+func isGitDirName(name string, ignoreCase bool) bool {
+	if ignoreCase {
+		return strings.EqualFold(name, GitDirName)
+	}
+	return name == GitDirName
 }
 
 // GrepResult is structure of a grep result.
@@ -1518,18 +1768,61 @@ func findMatchInFile(file *object.File, treeName string, opts *GrepOptions) ([]G
 	return grepResults, nil
 }
 
-// will walk up the directory tree removing all encountered empty
-// directories, not just the one containing this file
-func rmFileAndDirsIfEmpty(fs billy.Filesystem, name string) error {
-	if err := util.RemoveAll(fs, name); err != nil {
-		return err
+// unknownMode is the mode rmEntryAndDirsIfEmpty takes for an entry whose own
+// mode the caller cannot read. It is filemode.Empty, which the filemode
+// package defines as the mode of a tree element after its deletion.
+const unknownMode = filemode.Empty
+
+// rmEntryAndDirsIfEmpty removes one tracked entry, name, and its empty parent
+// directories.
+//
+// mode is the mode of the entry being removed, and selects the removal as
+// Git's [remove_or_warn] does: rmdir for a gitlink, which takes an empty
+// directory and nothing else, and unlink for every other mode, which takes
+// anything that is not a directory. So a submodule worktree with contents of
+// its own survives a reset that drops the gitlink, as does a file standing
+// where a gitlink is tracked, and a directory standing where a file is
+// tracked. With unknownMode only a nonempty directory is kept, the shape both
+// removals refuse.
+//
+// Where the removal does not apply, or fails on a directory that remains in
+// place, the entry is kept and parent cleanup stops; Git warns and continues,
+// and this returns nil. Removal is never recursive. Billy filesystems have no
+// shared directory-not-empty error, so directories are checked before removal
+// and again if removal fails.
+//
+// Paths rejected by the worktree filesystem because of a leading symlink are
+// left untouched, as in Git's [unlink_entry]. The symlink error stops parent
+// cleanup too, so the blocking symlink is preserved.
+//
+// [remove_or_warn]: https://github.com/git/git/blob/v2.54.0/entry.c#L610-L613
+// [unlink_entry]: https://github.com/git/git/blob/v2.54.0/entry.c#L595-L608
+func rmEntryAndDirsIfEmpty(fs billy.Filesystem, name string, mode filemode.FileMode) error {
+	if !canRemove(fs, name, mode) {
+		return nil
+	}
+
+	if err := fs.Remove(name); err != nil {
+		if errors.Is(err, errLeadingSymlink) {
+			return nil
+		}
+
+		if !os.IsNotExist(err) && !isDir(fs, name) {
+			return err
+		}
 	}
 
 	dir := filepath.Dir(name)
 	for dir != "." && dir != "" {
 		removed, err := removeDirIfEmpty(fs, dir)
-		if err != nil && !os.IsNotExist(err) {
-			return err
+		if err != nil {
+			if errors.Is(err, errLeadingSymlink) {
+				return nil
+			}
+
+			if !os.IsNotExist(err) && !isDir(fs, dir) {
+				return err
+			}
 		}
 
 		if !removed {
@@ -1545,9 +1838,7 @@ func rmFileAndDirsIfEmpty(fs billy.Filesystem, name string) error {
 	return nil
 }
 
-// removeDirIfEmpty will remove the supplied directory `dir` if
-// `dir` is empty
-// returns true if the directory was removed
+// removeDirIfEmpty removes dir if it is empty and reports whether it was removed.
 func removeDirIfEmpty(fs billy.Filesystem, dir string) (bool, error) {
 	files, err := fs.ReadDir(dir)
 	if err != nil {
@@ -1564,6 +1855,52 @@ func removeDirIfEmpty(fs billy.Filesystem, dir string) (bool, error) {
 	}
 
 	return true, nil
+}
+
+// isDir reports whether name is a directory. This is what a removal that has
+// already failed asks: a directory it could not take away is one Git would
+// have warned about and carried on from, and its contents are beside the
+// point once the removal has been refused.
+func isDir(fs billy.Filesystem, name string) bool {
+	fi, err := fs.Lstat(name)
+
+	return err == nil && fi.IsDir()
+}
+
+// canRemove reports whether the removal rmEntryAndDirsIfEmpty selects for
+// mode should be attempted on what stands at name. A name that cannot be
+// inspected is attempted, so the removal reports the outcome.
+func canRemove(fs billy.Filesystem, name string, mode filemode.FileMode) bool {
+	fi, err := fs.Lstat(name)
+	if err != nil {
+		return true
+	}
+
+	if !fi.IsDir() {
+		// unlink takes any non-directory; rmdir takes none of them.
+		return mode != filemode.Submodule
+	}
+
+	// A directory: unlink refuses it, and rmdir takes it only when empty.
+	if mode != filemode.Submodule && mode != unknownMode {
+		return false
+	}
+	return !nonemptyDir(fs, name)
+}
+
+// nonemptyDir reports whether name is a directory with entries in it, the
+// shape rmEntryAndDirsIfEmpty keeps without attempting a removal at all.
+//
+// A directory whose entries cannot be read reports false. It reaches the
+// removal, which fails, and isDir keeps it from there.
+func nonemptyDir(fs billy.Filesystem, name string) bool {
+	if !isDir(fs, name) {
+		return false
+	}
+
+	entries, err := fs.ReadDir(name)
+
+	return err == nil && len(entries) > 0
 }
 
 type indexBuilder struct {

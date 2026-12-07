@@ -23,6 +23,9 @@ type ConfigStorage struct {
 // When the worktreeConfig extension is active and a config.worktree file
 // exists, the returned config would be the worktree config overlayed over
 // the commonDir config.
+//
+// dotgit.DotGit reads core.protectNTFS with the same overlay on its own
+// (protectNTFS in dotgit/module.go); keep the two in step.
 func (c *ConfigStorage) Config() (conf *config.Config, err error) {
 	f, err := c.dir.Config()
 	if err != nil {
@@ -95,17 +98,17 @@ func (c *ConfigStorage) SetConfig(cfg *config.Config) (err error) {
 		}
 	}
 
+	b, err := cfg.Marshal()
+	if err != nil {
+		return err
+	}
+
 	f, err := c.dir.ConfigWriter()
 	if err != nil {
 		return err
 	}
 
 	defer ioutil.CheckClose(f, &err)
-
-	b, err := cfg.Marshal()
-	if err != nil {
-		return err
-	}
 
 	_, err = f.Write(b)
 	return err
@@ -236,9 +239,7 @@ func diffOptions(
 	var out formatcfg.Options
 
 	// Reverse iteration to preserve last-writer-wins semantics.
-	for i := len(updated) - 1; i >= 0; i-- {
-		opt := updated[i]
-
+	for _, opt := range slices.Backward(updated) {
 		if _, ok := seen[opt.Key]; ok {
 			continue
 		}

@@ -55,9 +55,40 @@ const (
 	alternatesPath     = "alternates"
 
 	tmpPackedRefsPrefix = "._packed-refs"
+	packedRefsHeader    = "# pack-refs with: "
 
 	packPrefix = "pack-"
 	packExt    = ".pack"
+	idxExt     = ".idx"
+	revExt     = ".rev"
+
+	// promisorExt marks a pack as having been received from a promisor
+	// remote, meaning objects it references but does not contain are
+	// promised by that remote rather than missing. Git refuses to treat
+	// such absences as legitimate without this marker: fsck reports them as
+	// broken links and gc fails outright.
+	promisorExt = ".promisor"
+
+	// refLockSuffix is what git's files backend appends to a loose reference
+	// while updating it: .git/refs/heads/main.lock holds the new value of
+	// refs/heads/main until the update is committed by renaming it into place.
+	refLockSuffix = ".lock"
+
+	// maxRefComponentLen bounds one path component of a reference this
+	// package creates. A loose reference and its reflog are files at
+	// .git/<name> and .git/logs/<name>, so every component of the name is a
+	// directory entry, and 255 is the limit those have on the filesystems
+	// go-git runs on.
+	maxRefComponentLen = 255
+
+	// maxRefLeafLen bounds the last component, the one that becomes the file
+	// holding the reference. Git needs room beside it for refLockSuffix, so
+	// the longest reference git can update stops that much short of the
+	// longest one a filesystem can hold. go-git writes the file in place and
+	// would take the longer name, which is the worse outcome of the two: not
+	// a reference that fails to store, but one only go-git can move, that
+	// git reports as unlockable whenever something finally tries.
+	maxRefLeafLen = maxRefComponentLen - len(refLockSuffix)
 )
 
 var (
@@ -89,13 +120,17 @@ var (
 	// resolve outside the modules/ subtree, mirroring canonical Git's
 	// "ignoring suspicious submodule name" defence.
 	ErrModuleNameEscape = errors.New("submodule name escapes modules/ directory")
-	// ErrReferenceNameEscape is returned when a reference name would
-	// resolve outside its reference sub-tree once turned into a path
-	// under the .git directory (e.g. a name with a ".." component).
+	// ErrReferenceNameEscape is returned when a reference name fails the
+	// filesystem storage's name checks. Reads and deletes require a safe path;
+	// writes also require a valid reference name. These errors also wrap
+	// plumbing.ErrInvalidReferenceName.
+	//
+	// A name refused only for its length wraps plumbing.ErrInvalidReferenceName
+	// without this one. Such a name reaches no path it should not; it is simply
+	// longer than git can lock, and calling that an escape would leave the
+	// sentinel meaning nothing in particular.
 	ErrReferenceNameEscape = errors.New("reference name escapes the reference storage")
 )
-
-func isPathSep(r rune) bool { return r == '/' || r == '\\' }
 
 // validReferenceName rejects reference names that cannot be safely turned into
 // a path under the .git directory. A loose reference (and its reflog) is stored
@@ -103,36 +138,146 @@ func isPathSep(r rune) bool { return r == '/' || r == '\\' }
 // a malicious remote — could climb out of its reference sub-tree and read,
 // overwrite, or delete unrelated metadata such as .git/config.
 //
-// The storage-safety gate is plumbing.ReferenceName.IsSafe, mirroring Git's
+// The first gate is plumbing.ReferenceName.IsSafe, mirroring Git's
 // refname_is_safe: a name must be under refs/ without escaping it, or be a
-// [A-Z_] pseudo-ref. This alone rejects absolute, drive-prefixed, escaping and
-// single-level metadata names. On top of it, this adds filesystem-specific
-// hardening that IsSafe's literal check does not cover: control characters, and
-// components a case-insensitive/NTFS/HFS+ filesystem would fold back to "." or
-// ".." (trailing dots/spaces, Alternate Data Streams, ignorable Unicode code
-// points). The per-component check is delegated to pathutil.IsHFSDot and
-// pathutil.IsNTFSDot with "." as the needle, exactly as validSubmoduleName
-// does, and runs regardless of host OS because a name can be authored on one OS
-// and reach this layer on another.
+// one-level [A-Z_] name. That rejects absolute, drive-prefixed, escaping and
+// lowercase single-level names such as "config".
+//
+// IsSafe is not sufficient on its own. Its [A-Z_] arm accepts *any* shouting
+// one-level name, so "CONFIG", "INDEX" and "SHALLOW" all pass
+// it — and on a case-insensitive filesystem (APFS by default on macOS, NTFS on
+// Windows) each of those resolves to the real .git/config, .git/index,
+// or .git/shallow. Writing a reference there corrupts the
+// repository; ".git/shallow" is worse still, because a bare object id followed
+// by a newline is a *valid* shallow file and silently turns the repository into
+// a shallow one at an attacker-chosen commit. So a one-level name is accepted
+// only when plumbing.ReferenceName.IsRoot says it is a genuine root ref (HEAD,
+// the *_HEAD pseudo-refs, AUTO_MERGE and friends), mirroring Git's
+// is_root_ref. An allowlist is deliberate: denying known .git entries would be
+// incomplete by construction and would drift as Git adds files.
+//
+// On top of that, pathutil.HasUnsafeComponent adds the filesystem-specific
+// hardening IsSafe's literal ".." comparison does not cover: control
+// characters, and components a case-insensitive/NTFS/HFS+ filesystem would fold
+// back to "." or ".." (trailing dots/spaces, Alternate Data Streams, ignorable
+// Unicode code points). The receive-pack refname gate calls the same helper, so
+// the two layers cannot drift apart.
+//
+// This is the whole gate for reading and deleting a reference. Creating or
+// updating one goes through validNewReferenceName, which adds the format rules
+// on top. Enumeration goes through neither: Refs reports what is on disk, and
+// the transport decides what may leave the process.
 func validReferenceName(name plumbing.ReferenceName) error {
+	// Every rejection wraps plumbing.ErrInvalidReferenceName as well as
+	// ErrReferenceNameEscape, because every one of them is a statement about
+	// the name and a caller has to be able to recognise that with one test.
+	// A fetch is the caller that matters: it turns "this name" into "skip
+	// this reference" rather than "abandon the fetch", and it must not have
+	// to know which of these rules the name broke.
 	if !name.IsSafe() {
-		return fmt.Errorf("%w: %q is not under refs/ nor a valid pseudo-ref", ErrReferenceNameEscape, string(name))
+		return fmt.Errorf("%w: %w: %q is not a safe reference name",
+			ErrReferenceNameEscape, plumbing.ErrInvalidReferenceName, string(name))
 	}
 
-	s := string(name)
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 || s[i] == 0x7f {
-			return fmt.Errorf("%w: %q", ErrReferenceNameEscape, s)
-		}
+	if !name.IsUnderRefs() && !name.IsRoot() {
+		return fmt.Errorf("%w: %w: %q is not under refs/ nor a root ref",
+			ErrReferenceNameEscape, plumbing.ErrInvalidReferenceName, string(name))
 	}
-	for _, part := range strings.FieldsFunc(s, isPathSep) {
-		// IsNTFSDot/IsHFSDot with a "." needle match ".." and its disguises
-		// but not a bare ".", so reject that component explicitly too.
-		if part == "." || pathutil.IsHFSDot(part, ".") || pathutil.IsNTFSDot(part, ".", "") {
-			return fmt.Errorf("%w: %q", ErrReferenceNameEscape, s)
-		}
+
+	if pathutil.HasUnsafeComponent(string(name)) {
+		return fmt.Errorf("%w: %w: %q has a control character or a path component that folds to a dot",
+			ErrReferenceNameEscape, plumbing.ErrInvalidReferenceName, string(name))
 	}
+
 	return nil
+}
+
+// validNewReferenceName is validReferenceName plus
+// plumbing.ReferenceName.Validate, go-git's check_refname_format, for the
+// character and component rules the path-safety checks do not cover, plus
+// validReferenceNameLength for what the path itself costs. SetRef and
+// ReflogWriter use it for creates, updates, and reflog appends.
+//
+// Of those rules the ".lock" suffix is the one that does damage without looking
+// like an escape, and a fetch reaches here with a name the remote chose. Git's
+// loose-reference iterator skips names ending in ".lock", so the name looks
+// inert, but .git/refs/heads/main.lock is the lock file Git creates to update
+// refs/heads/main:
+// storing one makes every later update of that ref fail with "File exists"
+// until someone deletes it by hand.
+// See https://github.com/git/git/blob/1630431f326e15fcde608827b5ff38422528eb59/refs/files-backend.c#L385-L391.
+//
+// Git's transaction_refname_valid first honors REF_SKIP_REFNAME_VERIFICATION
+// and otherwise rejects pseudorefs. For the remaining refs it applies
+// check_refname_format when the new object ID is present and nonzero, and
+// refname_is_safe otherwise. A name too malformed to create can therefore
+// remain safe to delete with git update-ref -d. Keeping that distinction here
+// allows a repository holding a planted "main.lock" to remove it.
+// See https://github.com/git/git/blob/1630431f326e15fcde608827b5ff38422528eb59/refs.c#L1368-L1396.
+//
+// Validate requires a "/", so a root ref would fail rule 2. IsRoot is what
+// gates a one-level name instead.
+func validNewReferenceName(name plumbing.ReferenceName) error {
+	if err := validReferenceName(name); err != nil {
+		return err
+	}
+
+	if err := validReferenceNameLength(name); err != nil {
+		return err
+	}
+
+	if !name.IsUnderRefs() {
+		return nil
+	}
+
+	if err := name.Validate(); err != nil {
+		return fmt.Errorf("%w: %w", ErrReferenceNameEscape, err)
+	}
+
+	return nil
+}
+
+// validReferenceNameLength rejects a new reference name holding a component no
+// directory entry could hold, or a leaf git could not lock. This is a property
+// of the files backend rather than of the name: check_refname_format has no
+// length rule, so plumbing.ReferenceName.Validate has none either, and the
+// limit belongs here with the rest of what storing a reference as a path costs.
+//
+// Git stops five bytes sooner than the filesystem does on the last component,
+// because updating refs/heads/<name> means creating refs/heads/<name>.lock
+// beside it. A name past that is one go-git stores and git cannot update:
+// git update-ref, git branch -f and a checkout of a worktree on that branch
+// all fail with ENAMETOOLONG, and nothing says so until one of them runs.
+//
+// Both rejections wrap plumbing.ErrInvalidReferenceName, so a fetch skips the
+// reference and keeps the rest, as it does for every other arm of the gate.
+// Neither quotes the name: a name this long would be most of the message.
+func validReferenceNameLength(name plumbing.ReferenceName) error {
+	s := string(name)
+
+	leaf := s
+	if i := strings.LastIndexByte(s, '/'); i >= 0 {
+		leaf = s[i+1:]
+	}
+
+	if len(leaf) > maxRefLeafLen {
+		return fmt.Errorf("%w: reference name ends in a %d byte component, over the %d byte limit a %q file leaves it",
+			plumbing.ErrInvalidReferenceName, len(leaf), maxRefLeafLen, refLockSuffix)
+	}
+
+	for rest := s; ; {
+		i := strings.IndexByte(rest, '/')
+		if i < 0 {
+			return nil
+		}
+
+		if i > maxRefComponentLen {
+			return fmt.Errorf("%w: reference name holds a %d byte path component, over the %d byte limit",
+				plumbing.ErrInvalidReferenceName, i, maxRefComponentLen)
+		}
+
+		rest = rest[i+1:]
+	}
 }
 
 // Options holds configuration for the storage.
@@ -169,6 +314,22 @@ type Options struct {
 
 // The DotGit type represents a local git repository on disk. This
 // type is not zero-value-safe, use the New function to initialize it.
+//
+// Ref and RemoveRef permit malformed names such as refs/heads/main.lock but
+// reject unsafe paths, including backslashes, control characters and components
+// that HFS+ or NTFS could fold to "." or "..", on every operating system.
+// SetRef and ReflogWriter additionally require valid reference-name syntax and
+// a name short enough for git to lock.
+// Refs applies neither name check, so a returned entry may be inaccessible
+// through Ref and RemoveRef.
+//
+// Existing entries rejected by the path checks need external repair. On a
+// filesystem that preserves the exact spelling without aliasing, native Git's
+// update-ref -d may remove them. Otherwise, back up the repository and remove
+// the exact loose file or packed-refs entry with filesystem tools while the
+// repository is idle. Never normalize such a name to a different path.
+//
+// https://github.com/git/git/blob/1630431f326e15fcde608827b5ff38422528eb59/Documentation/git-update-ref.adoc#L39-L40
 type DotGit struct {
 	options Options
 	fs      billy.Filesystem
@@ -182,12 +343,19 @@ type DotGit struct {
 	objectList []plumbing.Hash // sorted
 	objectMap  map[plumbing.Hash]struct{}
 	packList   []plumbing.Hash
-	packMap    map[plumbing.Hash]struct{}
+	packBases  map[plumbing.Hash][]string
 
 	// packHandles caches one [*packhandle.PackHandle] per pack hash,
 	// guarded by packHandlesMu. Lazy-initialised on first use.
 	packHandlesMu sync.Mutex
 	packHandles   map[plumbing.Hash]*packhandle.PackHandle
+
+	// foundBases records, outside ExclusiveAccess, the base name of every
+	// pack the last directory listing found, guarded by foundBasesMu. With
+	// it, one listing serves every pack not named pack-<hash>, and the
+	// directory is listed again only when a recorded pack's .pack is gone.
+	foundBasesMu sync.Mutex
+	foundBases   map[plumbing.Hash]string
 }
 
 // New returns a DotGit value ready to be used. The path argument must
@@ -251,7 +419,7 @@ func (d *DotGit) Close() error {
 		}
 	}
 
-	d.packMap = nil
+	d.packBases = nil
 
 	return errors.Join(phErrs...)
 }
@@ -330,7 +498,7 @@ func (d *DotGit) ReflogReader(name plumbing.ReferenceName) (billy.File, error) {
 // ReflogWriter returns a file pointer for appending to the reflog for the given reference.
 // It creates the file and any necessary parent directories if they don't exist.
 func (d *DotGit) ReflogWriter(name plumbing.ReferenceName) (billy.File, error) {
-	if err := validReferenceName(name); err != nil {
+	if err := validNewReferenceName(name); err != nil {
 		return nil, err
 	}
 	p := d.fs.Join(logsPath, string(name))
@@ -367,100 +535,289 @@ func (d *DotGit) NewObjectPack() (*PackWriter, error) {
 	return pw, nil
 }
 
-// ObjectPacks returns the list of availables packfiles
-func (d *DotGit) ObjectPacks() ([]plumbing.Hash, error) {
-	if !d.options.ExclusiveAccess {
-		return d.objectPacks()
-	}
-
-	err := d.genPackList()
+// NewPromisorObjectPack is NewObjectPack for a packfile received from a
+// promisor remote, as a filtered (partial clone) fetch produces. Alongside the
+// pack it writes a .promisor sidecar containing marker, which is how git tells
+// objects the remote deliberately withheld from ones that are genuinely
+// missing. Without it git reports the withheld objects as broken links and
+// refuses to gc the repository.
+//
+// Git writes the refs it sought as the marker, one "<hash> <ref>" line each,
+// when the pack came from a fetch, and an empty marker when repacking. Either
+// is accepted: only the file's presence is ever consulted, never its contents.
+func (d *DotGit) NewPromisorObjectPack(marker string) (*PackWriter, error) {
+	pw, err := d.NewObjectPack()
 	if err != nil {
 		return nil, err
 	}
 
-	return d.packList, nil
+	pw.promisor = &marker
+	return pw, nil
 }
 
-func (d *DotGit) objectPacks() ([]plumbing.Hash, error) {
-	packDir := d.fs.Join(objectsPath, packPath)
-	files, err := d.fs.ReadDir(packDir)
+// PromisorObjectPacks returns the hashes of the packs that were received from a
+// promisor remote, that is those carrying a .promisor marker.
+func (d *DotGit) PromisorObjectPacks() ([]plumbing.Hash, error) {
+	packs, bases, err := d.packCatalog()
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-
 		return nil, err
 	}
 
-	packs := make([]plumbing.Hash, 0, len(files))
+	var promisors []plumbing.Hash
+	for _, h := range packs {
+		for _, base := range bases[h] {
+			ok, err := d.hasPromisor(base)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				promisors = append(promisors, h)
+				break
+			}
+		}
+	}
+
+	return promisors, nil
+}
+
+// hasPromisor reports whether the pack stored under base carries a .promisor
+// marker.
+func (d *DotGit) hasPromisor(base string) (bool, error) {
+	fi, err := d.fs.Lstat(d.packFilePath(base, promisorExt))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return fi.Mode().IsRegular(), nil
+}
+
+// ObjectPacks returns the hashes of packfiles that have corresponding index
+// files. Packs without indexes are ignored because they cannot be read, and
+// PackWriter publishes each index before making its pack visible.
+func (d *DotGit) ObjectPacks() ([]plumbing.Hash, error) {
+	packs, _, err := d.packCatalog()
+	return packs, err
+}
+
+// packCatalog returns the readable packs, along with the base names (the file
+// name without its extension) each one is stored under. Under ExclusiveAccess
+// the result is cached until the pack set changes.
+func (d *DotGit) packCatalog() ([]plumbing.Hash, map[plumbing.Hash][]string, error) {
+	if !d.options.ExclusiveAccess {
+		return d.scanPacks()
+	}
+
+	if err := d.genPackList(); err != nil {
+		return nil, nil, err
+	}
+
+	return d.packList, d.packBases, nil
+}
+
+// scanPacks lists objects/pack: like git, any .pack with an .idx of the same
+// base name is a pack whatever its prefix, so the loose-<hash> packs of
+// `git maintenance run --task=loose-objects` are read alongside pack-<hash>.
+// Unlike git, the base name must end in -<hash>, which is the pack checksum
+// and the key the pack is listed under; two names sharing a hash hold the
+// same pack, and pack-<hash>, the name go-git itself writes, is listed first.
+//
+// Names starting with a dot are skipped: `git repack` writes its packs as
+// .tmp-<pid>-pack-<hash> and then renames them, so reading one races with
+// the rename. Git loads them too but retries a pack that vanishes; go-git
+// would fail the read instead.
+func (d *DotGit) scanPacks() ([]plumbing.Hash, map[plumbing.Hash][]string, error) {
+	bases := make(map[plumbing.Hash][]string)
+	files, err := d.fs.ReadDir(d.fs.Join(objectsPath, packPath))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, bases, nil
+		}
+
+		return nil, nil, err
+	}
+
+	var withPack []string
+	withIdx := make(map[string]struct{}, len(files))
 	for _, f := range files {
 		n := f.Name()
-		if !strings.HasSuffix(n, packExt) || !strings.HasPrefix(n, packPrefix) {
+		if strings.HasPrefix(n, ".") {
+			continue
+		}
+		if base, ok := strings.CutSuffix(n, packExt); ok {
+			withPack = append(withPack, base)
+		} else if base, ok := strings.CutSuffix(n, idxExt); ok {
+			withIdx[base] = struct{}{}
+		}
+	}
+
+	packs := make([]plumbing.Hash, 0, len(withPack))
+	for _, base := range withPack {
+		if _, ok := withIdx[base]; !ok {
 			continue
 		}
 
-		h := plumbing.NewHash(n[5 : len(n)-5]) // pack-(hash).pack
-		if h.IsZero() {
-			// Ignore files with badly-formatted names.
+		h, ok := packBaseHash(base)
+		if !ok {
 			continue
 		}
-		packs = append(packs, h)
+
+		if _, seen := bases[h]; !seen {
+			packs = append(packs, h)
+		}
+		if base == packPrefix+h.String() {
+			bases[h] = slices.Insert(bases[h], 0, base)
+		} else {
+			bases[h] = append(bases[h], base)
+		}
 	}
 
-	return packs, nil
+	return packs, bases, nil
 }
 
-func (d *DotGit) objectPackPath(hash plumbing.Hash, extension string) string {
-	return d.fs.Join(objectsPath, packPath, fmt.Sprintf("pack-%s.%s", hash.String(), extension))
-}
-
-func (d *DotGit) objectPackOpen(hash plumbing.Hash, extension string) (billy.File, error) {
-	err := d.hasPack(hash)
-	if err != nil {
-		return nil, err
+// packBaseHash parses the hash from a pack base name of the form
+// <prefix>-<hash>, which is how `git pack-objects <base-name>` names its
+// output.
+func packBaseHash(base string) (plumbing.Hash, bool) {
+	i := strings.LastIndexByte(base, '-')
+	if i < 0 {
+		return plumbing.ZeroHash, false
 	}
 
-	path := d.objectPackPath(hash, extension)
-	pack, err := d.fs.Open(path)
-	if err != nil {
+	hex := base[i+1:]
+	h := plumbing.NewHash(hex)
+	return h, !h.IsZero() && h.String() == hex
+}
+
+// cachedPackBase returns the base name the pack is listed under in the
+// ExclusiveAccess catalog.
+func (d *DotGit) cachedPackBase(hash plumbing.Hash) (string, error) {
+	if err := d.genPackList(); err != nil {
+		return "", err
+	}
+
+	bases, ok := d.packBases[hash]
+	if !ok {
+		return "", ErrPackfileNotFound
+	}
+
+	return bases[0], nil
+}
+
+// withPackFile calls op with the path of the pack's file with extension ext.
+// A file that does not exist is reported as [ErrPackfileNotFound], whatever
+// the access mode. Outside ExclusiveAccess, op is tried on the base name the
+// last directory listing found the pack under, or pack-<hash> when it has
+// not been listed, and the directory is listed again only when the pack has
+// not been listed or its .pack is gone, so the common case costs no syscall
+// beyond op itself.
+func (d *DotGit) withPackFile(hash plumbing.Hash, ext string, op func(path string) error) error {
+	opAt := func(base string) error {
+		err := op(d.packFilePath(base, ext))
 		if os.IsNotExist(err) {
-			return nil, ErrPackfileNotFound
+			return ErrPackfileNotFound
 		}
-
-		return nil, err
+		return err
 	}
 
-	return pack, nil
+	if d.options.ExclusiveAccess {
+		base, err := d.cachedPackBase(hash)
+		if err != nil {
+			return err
+		}
+
+		return opAt(base)
+	}
+
+	d.foundBasesMu.Lock()
+	base, recorded := d.foundBases[hash]
+	d.foundBasesMu.Unlock()
+	if !recorded {
+		base = packPrefix + hash.String()
+	}
+
+	err := opAt(base)
+	if !errors.Is(err, ErrPackfileNotFound) {
+		return err
+	}
+
+	// A recorded name can go stale, for instance when another goroutine
+	// lists the directory while DeleteOldObjectPackAndIndex removes the
+	// pack. The lazy index reopens the .idx without opening the .pack, so
+	// the .pack is checked before trusting the record.
+	if recorded && ext != packExt {
+		if _, statErr := d.fs.Lstat(d.packFilePath(base, packExt)); statErr == nil {
+			return err
+		}
+	}
+
+	_, bases, scanErr := d.scanPacks()
+	if scanErr != nil {
+		return scanErr
+	}
+
+	found := make(map[plumbing.Hash]string, len(bases))
+	for h, b := range bases {
+		found[h] = b[0]
+	}
+	d.foundBasesMu.Lock()
+	d.foundBases = found
+	d.foundBasesMu.Unlock()
+
+	listed, ok := found[hash]
+	if !ok || listed == base {
+		return err
+	}
+
+	return opAt(listed)
+}
+
+// packFilePath returns the path of the file with extension ext of the pack
+// stored under base.
+func (d *DotGit) packFilePath(base, ext string) string {
+	return d.fs.Join(objectsPath, packPath, base+ext)
+}
+
+// objectPackOpen opens the pack's file with extension ext.
+func (d *DotGit) objectPackOpen(hash plumbing.Hash, ext string) (billy.File, error) {
+	var f billy.File
+	err := d.withPackFile(hash, ext, func(path string) (err error) {
+		f, err = d.fs.Open(path)
+		return err
+	})
+
+	return f, err
+}
+
+// packFileSize returns the size of the pack's file with extension ext.
+func (d *DotGit) packFileSize(hash plumbing.Hash, ext string) (int64, error) {
+	var size int64
+	err := d.withPackFile(hash, ext, func(path string) error {
+		fi, err := d.fs.Stat(path)
+		if err != nil {
+			return err
+		}
+		size = fi.Size()
+		return nil
+	})
+
+	return size, err
 }
 
 // ObjectPack returns a fs.File of the given packfile.
 func (d *DotGit) ObjectPack(hash plumbing.Hash) (billy.File, error) {
-	err := d.hasPack(hash)
-	if err != nil {
-		return nil, err
-	}
-
-	return d.objectPackOpen(hash, `pack`)
+	return d.objectPackOpen(hash, packExt)
 }
 
 // ObjectPackIdx returns a fs.File of the index file for a given packfile.
 func (d *DotGit) ObjectPackIdx(hash plumbing.Hash) (billy.File, error) {
-	err := d.hasPack(hash)
-	if err != nil {
-		return nil, err
-	}
-
-	return d.objectPackOpen(hash, `idx`)
+	return d.objectPackOpen(hash, idxExt)
 }
 
 // ObjectPackRev returns a fs.File of the reverse index file for a given packfile.
 func (d *DotGit) ObjectPackRev(hash plumbing.Hash) (billy.File, error) {
-	err := d.hasPack(hash)
-	if err != nil {
-		return nil, err
-	}
-
-	return d.objectPackOpen(hash, `rev`)
+	return d.objectPackOpen(hash, revExt)
 }
 
 // OpenPackRev returns a [idxfile.ReadAtCloser] for the reverse index of the given
@@ -535,12 +892,11 @@ func (d *DotGit) packHandle(hash plumbing.Hash) (*packhandle.PackHandle, error) 
 		return h, nil
 	}
 
-	if err := d.hasPack(hash); err != nil {
-		return nil, err
+	if d.options.ExclusiveAccess {
+		if _, err := d.cachedPackBase(hash); err != nil {
+			return nil, err
+		}
 	}
-
-	packPath := d.objectPackPath(hash, "pack")
-	idxPath := d.objectPackPath(hash, "idx")
 
 	sources := packhandle.Sources{
 		Pack: packhandle.Source{
@@ -548,11 +904,7 @@ func (d *DotGit) packHandle(hash plumbing.Hash) (*packhandle.PackHandle, error) 
 				return d.ObjectPack(hash)
 			},
 			Size: func() (int64, error) {
-				fi, err := d.fs.Stat(packPath)
-				if err != nil {
-					return 0, err
-				}
-				return fi.Size(), nil
+				return d.packFileSize(hash, packExt)
 			},
 		},
 		Idx: packhandle.Source{
@@ -560,11 +912,7 @@ func (d *DotGit) packHandle(hash plumbing.Hash) (*packhandle.PackHandle, error) 
 				return d.ObjectPackIdx(hash)
 			},
 			Size: func() (int64, error) {
-				fi, err := d.fs.Stat(idxPath)
-				if err != nil {
-					return 0, err
-				}
-				return fi.Size(), nil
+				return d.packFileSize(hash, idxExt)
 			},
 		},
 		Rev: packhandle.Source{
@@ -668,20 +1016,46 @@ func (a packHandleAdapter) PackHash() (plumbing.Hash, error) {
 	return m.ID, nil
 }
 
-// DeleteOldObjectPackAndIndex removes a pack and its index if older than t.
-// The .pack, .idx and .rev files are each attempted independently; any
-// failures are joined into the returned error so a partial failure cannot
+// DeleteOldObjectPackAndIndex removes the pack-<hash> copy of a pack and its
+// index if older than t. Copies under other names, such as the loose-<hash>
+// packs of `git maintenance run --task=loose-objects`, are left in place, and
+// while they are, pack-<hash> files that are missing are not an error: those
+// packs hold objects that only the index or a reflog reach, which a repack
+// that walks only the refs does not copy into the pack that replaces them.
+//
+// The .pack, .idx, .rev and .promisor files are each attempted independently;
+// any failures are joined into the returned error so a partial failure cannot
 // leave orphaned siblings on disk. A missing .rev is not an error — the
-// reverse index is optional and may have been generated only in memory.
+// reverse index is optional and may have been generated only in memory — and
+// neither is a missing .promisor, which only packs fetched from a promisor
+// remote carry.
+//
+// The .promisor is the one sibling that is not independent: it is removed only
+// once the pack itself is gone, since a pack left on disk without it reads as
+// corrupt.
 func (d *DotGit) DeleteOldObjectPackAndIndex(hash plumbing.Hash, t time.Time) error {
 	var errs []error
 	if err := d.cleanPackList(); err != nil {
 		errs = append(errs, err)
 	}
 
-	packPath := d.objectPackPath(hash, `pack`)
+	base := packPrefix + hash.String()
+	_, listed, err := d.scanPacks()
+	if err != nil {
+		errs = append(errs, err)
+		return errors.Join(errs...)
+	}
+	// While the pack stays readable under another name, whatever is left of
+	// pack-<hash> is an orphan, and files missing from it are not an error.
+	storedElsewhere := slices.ContainsFunc(listed[hash], func(b string) bool { return b != base })
+
+	packPath := d.packFilePath(base, packExt)
+	fi, err := d.fs.Stat(packPath)
+	if storedElsewhere && os.IsNotExist(err) {
+		return errors.Join(errs...)
+	}
+
 	if !t.IsZero() {
-		fi, err := d.fs.Stat(packPath)
 		if err != nil {
 			errs = append(errs, err)
 			return errors.Join(errs...)
@@ -692,14 +1066,41 @@ func (d *DotGit) DeleteOldObjectPackAndIndex(hash plumbing.Hash, t time.Time) er
 		}
 	}
 
-	for _, ext := range []string{`pack`, `idx`, `rev`} {
-		if err := d.fs.Remove(d.objectPackPath(hash, ext)); err != nil {
-			if ext == `rev` && os.IsNotExist(err) {
+	// The pack goes first, because the .promisor may only outlive it, never the
+	// other way round. A marker removed while its pack is still readable turns
+	// every object the promisor remote withheld into what git reports as a
+	// broken link, so on a removal that leaves the pack behind the marker stays
+	// too. An already-absent pack is a different matter: the marker is then an
+	// orphan vouching for nothing, and goes.
+	packGone := true
+	if err := d.fs.Remove(packPath); err != nil {
+		if !os.IsNotExist(err) {
+			packGone = false
+			errs = append(errs, err)
+		} else if !storedElsewhere {
+			errs = append(errs, err)
+		}
+	}
+
+	siblings := []string{idxExt, revExt}
+	if packGone {
+		siblings = append(siblings, promisorExt)
+	}
+
+	for _, ext := range siblings {
+		if err := d.fs.Remove(d.packFilePath(base, ext)); err != nil {
+			if (storedElsewhere || ext == revExt || ext == promisorExt) && os.IsNotExist(err) {
 				continue
 			}
 			errs = append(errs, err)
 		}
 	}
+
+	// A reader may have recorded pack-<hash> since cleanPackList dropped the
+	// records above.
+	d.foundBasesMu.Lock()
+	delete(d.foundBases, hash)
+	d.foundBasesMu.Unlock()
 
 	d.packHandlesMu.Lock()
 	ph, ok := d.packHandles[hash]
@@ -902,8 +1303,12 @@ func (d *DotGit) hasObject(h plumbing.Hash) error {
 // The errors are joined and returned so callers can surface them
 // rather than silently masking I/O failures during cleanup.
 func (d *DotGit) cleanPackList() error {
-	d.packMap = nil
+	d.packBases = nil
 	d.packList = nil
+
+	d.foundBasesMu.Lock()
+	d.foundBases = nil
+	d.foundBasesMu.Unlock()
 
 	d.packHandlesMu.Lock()
 	handles := d.packHandles
@@ -920,41 +1325,16 @@ func (d *DotGit) cleanPackList() error {
 }
 
 func (d *DotGit) genPackList() error {
-	if d.packMap != nil {
+	if d.packBases != nil {
 		return nil
 	}
 
-	op, err := d.objectPacks()
+	packs, bases, err := d.scanPacks()
 	if err != nil {
 		return err
 	}
 
-	d.packMap = make(map[plumbing.Hash]struct{}, len(op))
-	d.packList = nil
-
-	for _, h := range op {
-		d.packList = append(d.packList, h)
-		d.packMap[h] = struct{}{}
-	}
-
-	return nil
-}
-
-func (d *DotGit) hasPack(h plumbing.Hash) error {
-	if !d.options.ExclusiveAccess {
-		return nil
-	}
-
-	err := d.genPackList()
-	if err != nil {
-		return err
-	}
-
-	_, ok := d.packMap[h]
-	if !ok {
-		return ErrPackfileNotFound
-	}
-
+	d.packList, d.packBases = packs, bases
 	return nil
 }
 
@@ -1098,14 +1478,25 @@ func (d *DotGit) checkReferenceAndTruncate(f billy.File, old *plumbing.Reference
 }
 
 // SetRef stores a reference, optionally checking that old matches the current value.
+// The reference name must pass the write checks described by DotGit, and the
+// target of a symbolic reference must pass the read checks.
 func (d *DotGit) SetRef(r, old *plumbing.Reference) error {
-	if err := validReferenceName(r.Name()); err != nil {
+	if err := validNewReferenceName(r.Name()); err != nil {
 		return err
 	}
 
 	var content string
 	switch r.Type() {
 	case plumbing.SymbolicReference:
+		// The target becomes a path under .git each time the reference is
+		// resolved, and a remote can choose it through a symref-target. Git
+		// writes a target verbatim and refuses to resolve one that fails
+		// refname_is_safe, so only path safety is required here. A target
+		// that fails the format rules, such as clone's refs/heads/.invalid
+		// placeholder, is still accepted.
+		if err := validReferenceName(r.Target()); err != nil {
+			return fmt.Errorf("symbolic reference %q target: %w", r.Name(), err)
+		}
 		content = fmt.Sprintf("ref: %s\n", r.Target())
 	case plumbing.HashReference:
 		content = fmt.Sprintln(r.Hash().String())
@@ -1137,6 +1528,11 @@ func (d *DotGit) Refs() ([]*plumbing.Reference, error) {
 }
 
 // Ref returns the reference for a given reference name.
+// It rejects names that fail the path-safety checks described by DotGit, even
+// when Refs returns an entry with that name.
+// It falls back to packed-refs when the loose reference is missing, empty, or
+// its path is a directory. Other loose-reference read errors are returned to the
+// caller.
 func (d *DotGit) Ref(name plumbing.ReferenceName) (*plumbing.Reference, error) {
 	if err := validReferenceName(name); err != nil {
 		return nil, err
@@ -1145,6 +1541,9 @@ func (d *DotGit) Ref(name plumbing.ReferenceName) (*plumbing.Reference, error) {
 	ref, err := d.readReferenceFile(".", name.String())
 	if err == nil {
 		return ref, nil
+	}
+	if !os.IsNotExist(err) && !errors.Is(err, ErrIsDir) && !errors.Is(err, ErrEmptyRefFile) {
+		return nil, err
 	}
 
 	return d.packedRef(name)
@@ -1204,6 +1603,7 @@ func (d *DotGit) packedRef(name plumbing.ReferenceName) (*plumbing.Reference, er
 }
 
 // RemoveRef removes a reference by name.
+// It permits invalid-format names but rejects unsafe paths as described by DotGit.
 func (d *DotGit) RemoveRef(name plumbing.ReferenceName) error {
 	if err := validReferenceName(name); err != nil {
 		return err
@@ -1235,10 +1635,6 @@ func refsRecvFunc(refs *[]*plumbing.Reference, seen map[plumbing.ReferenceName]b
 
 func (d *DotGit) addRefsFromPackedRefs(refs *[]*plumbing.Reference, seen map[plumbing.ReferenceName]bool) (err error) {
 	return d.findPackedRefs(refsRecvFunc(refs, seen))
-}
-
-func (d *DotGit) addRefsFromPackedRefsFile(refs *[]*plumbing.Reference, f billy.File, seen map[plumbing.ReferenceName]bool) (err error) {
-	return d.findPackedRefsInFile(f, refsRecvFunc(refs, seen))
 }
 
 func (d *DotGit) openAndLockPackedRefs(doCreate bool) (
@@ -1328,16 +1724,22 @@ func (d *DotGit) rewritePackedRefsWithoutRef(name plumbing.ReferenceName) (err e
 	}()
 
 	s := bufio.NewScanner(pr)
-	found := false
+	found, dropping := false, false
 	for s.Scan() {
 		line := s.Text()
+		// A peeled line belongs to the reference before it, and goes with it.
+		if dropping && strings.HasPrefix(line, "^") {
+			continue
+		}
+		dropping = false
+
 		ref, err := d.processLine(line)
 		if err != nil {
 			return err
 		}
 
 		if ref != nil && ref.Name() == name {
-			found = true
+			found, dropping = true, true
 			continue
 		}
 
@@ -1465,7 +1867,10 @@ func (d *DotGit) CountLooseRefs() (int, error) {
 	return len(refs), nil
 }
 
-// PackRefs packs all loose refs into the packed-refs file.
+// PackRefs packs loose nonzero hash references with valid Git names into
+// packed-refs. Symbolic references, zero hashes and malformed names remain
+// loose. It does not verify whether referenced objects exist. Existing packed
+// references are retained unless replaced by a packable loose reference.
 //
 // This implementation only works under the assumption that the view
 // of the file system won't be updated during this operation.  This
@@ -1488,19 +1893,86 @@ func (d *DotGit) PackRefs() (err error) {
 	}
 	defer ioutil.CheckClose(f, &err)
 
-	// Gather all refs using addRefsFromRefDir and addRefsFromPackedRefs.
+	// Keep enumeration complete, but pack only loose references representable
+	// in packed-refs. A skipped loose reference must not suppress the existing
+	// packed value it shadows; it continues to shadow that value on disk.
 	var refs []*plumbing.Reference
 	seen := make(map[plumbing.ReferenceName]bool)
 	if err = d.addRefsFromRefDir(&refs, seen); err != nil {
 		return err
 	}
-	if len(refs) == 0 {
-		// Nothing to do!
-		return nil
+	packable := refs[:0]
+	for _, ref := range refs {
+		if ref.Type() != plumbing.HashReference || ref.Hash().IsZero() || ref.Name().Validate() != nil {
+			delete(seen, ref.Name())
+			continue
+		}
+		packable = append(packable, ref)
 	}
-	numLooseRefs := len(refs)
-	if err = d.addRefsFromPackedRefsFile(&refs, f, seen); err != nil {
+	refs = packable
+	if len(refs) == 0 {
+		// Nothing to pack, but a file without the sorted trait is rewritten
+		// sorted, so that readers can stop scanning it early.
+		header, err := bufio.NewReader(f).ReadString('\n')
+		if err != nil && err != io.EOF {
+			return err
+		}
+		traits, ok := strings.CutPrefix(strings.TrimSuffix(header, "\n"), packedRefsHeader)
+		if header == "" || ok && slices.Contains(strings.Split(traits, " "), "sorted") {
+			return nil
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+	}
+
+	// Existing records, a reference line and the peeled lines after it, are
+	// kept verbatim, so that PackRefs neither drops their peeled values nor
+	// rewrites an ID it could not parse. A packed loose reference replaces
+	// the record of the same name, and the first of repeated names is kept.
+	type record struct{ name, text string }
+	var records []record
+	for _, ref := range refs {
+		records = append(records, record{ref.Name().String(), ref.String() + "\n"})
+	}
+	content, err := io.ReadAll(f)
+	if err != nil {
 		return err
+	}
+	// A peeled line may only follow a reference line, at most once, as git
+	// requires. peeledOwner is the record it then belongs to, or -1 when it
+	// belongs to a record being dropped.
+	peeledOwner, peelable := -1, false
+	for line := range strings.Lines(string(content)) {
+		if !strings.HasSuffix(line, "\n") {
+			line += "\n"
+		}
+		switch {
+		case line == "\n" || line[0] == '#':
+			continue
+		case line[0] == '^':
+			if !peelable {
+				return ErrPackedRefsBadFormat
+			}
+			peelable = false
+			if peeledOwner >= 0 {
+				records[peeledOwner].text += line
+			}
+			continue
+		}
+
+		peelable = true
+		_, name, ok := strings.Cut(strings.TrimSuffix(line, "\n"), " ")
+		if !ok || strings.Contains(name, " ") {
+			return ErrPackedRefsBadFormat
+		}
+		if seen[plumbing.ReferenceName(name)] {
+			peeledOwner = -1
+			continue
+		}
+		seen[plumbing.ReferenceName(name)] = true
+		records = append(records, record{name, line})
+		peeledOwner = len(records) - 1
 	}
 
 	// Write them all to a new temp packed-refs file.
@@ -1514,10 +1986,22 @@ func (d *DotGit) PackRefs() (err error) {
 		_ = d.fs.Remove(tmpName) // don't check err, we might have renamed it
 	}()
 
+	// Write the records sorted by name under a header saying so, which lets
+	// readers stop scanning early, as git's writer does:
+	// https://github.com/git/git/blob/0f8e75abebff0877cae681a3d5ff31ac47f54220/refs/packed-backend.c#L1334-L1343
+	// Only records kept from the old file carry peeled values, so the peeled
+	// traits must not be claimed; they would tell readers that no other tag
+	// can be peeled:
+	// https://github.com/git/git/blob/0f8e75abebff0877cae681a3d5ff31ac47f54220/refs/packed-backend.c#L697-L724
+	slices.SortStableFunc(records, func(a, b record) int {
+		return strings.Compare(a.name, b.name)
+	})
 	w := bufio.NewWriter(tmp)
-	for _, ref := range refs {
-		_, err = w.WriteString(ref.String() + "\n")
-		if err != nil {
+	if _, err = w.WriteString(packedRefsHeader + "sorted \n"); err != nil {
+		return err
+	}
+	for _, r := range records {
+		if _, err = w.WriteString(r.text); err != nil {
 			return err
 		}
 	}
@@ -1532,9 +2016,8 @@ func (d *DotGit) PackRefs() (err error) {
 		return err
 	}
 
-	// Delete all the loose refs, while still holding the packed-refs
-	// lock.
-	for _, ref := range refs[:numLooseRefs] {
+	// Delete only the loose refs packed above, while holding the packed-refs lock.
+	for _, ref := range refs {
 		path := d.fs.Join(".", ref.Name().String())
 		err = d.fs.Remove(path)
 		if err != nil && !os.IsNotExist(err) {
@@ -1552,7 +2035,15 @@ func (d *DotGit) PackRefs() (err error) {
 // cleaned. The config-layer parser also validates submodule names,
 // but Module may be reached from any caller that constructs a
 // Submodule struct programmatically and so bypasses the parser.
+//
+// path.Clean does not account for filesystem-specific aliases of the
+// current or the parent directory, so the name is checked with
+// pathutil.ValidStorageName, as the config layer checks it, before the
+// path is constructed.
 func (d *DotGit) Module(name string) (billy.Filesystem, error) {
+	if err := d.checkModuleName(name, runtime.GOOS == "windows"); err != nil {
+		return nil, err
+	}
 	p := d.fs.Join(modulePath, name)
 	cleaned := path.Clean(filepath.ToSlash(p))
 	if cleaned != modulePath && !strings.HasPrefix(cleaned, modulePath+"/") {
@@ -1728,7 +2219,7 @@ func isHexAlpha(b byte) bool {
 func incBytes(in []byte) (out []byte, overflow bool) {
 	out = make([]byte, len(in))
 	copy(out, in)
-	for i := len(out) - 1; i >= 0; i-- {
+	for i := range slices.Backward(out) {
 		out[i]++
 		if out[i] != 0 {
 			return out, overflow // Didn't overflow.

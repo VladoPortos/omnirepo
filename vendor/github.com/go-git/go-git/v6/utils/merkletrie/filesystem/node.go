@@ -3,6 +3,7 @@ package filesystem
 
 import (
 	"io"
+	iofs "io/fs"
 	"os"
 	"path"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/go-git/go-billy/v6"
 
+	"github.com/go-git/go-git/v6/internal/sync"
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/filemode"
 	format "github.com/go-git/go-git/v6/plumbing/format/config"
@@ -18,31 +20,46 @@ import (
 	"github.com/go-git/go-git/v6/utils/convert"
 	"github.com/go-git/go-git/v6/utils/ioutil"
 	"github.com/go-git/go-git/v6/utils/merkletrie/noder"
-	"github.com/go-git/go-git/v6/utils/sync"
 )
-
-var ignore = map[string]bool{
-	".git": true,
-}
 
 // Options contains configuration for the filesystem node.
 type Options struct {
 	// AutoCRLF converts CRLF line endings in text files into LF line endings.
 	AutoCRLF bool
 
+	// ObjectFormat is the object format the hashes of the files are
+	// computed in, which must be the index's for them to compare equal.
+	// SHA-1 is used when it is unset.
+	ObjectFormat format.ObjectFormat
+
 	// Index is used to enable the metadata-first comparison optimization while
 	// correctly handling the "racy git" condition. If no index is provided,
 	// the function works without the optimization.
 	Index *index.Index
 
-	// IgnoreMatcher, if non-nil, is consulted while walking the tree.
-	// Untracked entries (files or directories) that match the matcher are
-	// excluded from the walk so callers do not have to descend into large
-	// gitignored directories like node_modules. Tracked entries are always
-	// walked even if they match, so modifications to them are still
-	// reported. Requires Index to be set: without an index there is no way
-	// to identify tracked entries, so the matcher is treated as a no-op.
-	IgnoreMatcher gitignore.Matcher
+	// IgnoreScope, if non-nil, is consulted while walking the tree. Untracked
+	// entries (files or directories) that it reports as ignored are excluded
+	// from the walk, so callers do not have to descend into large gitignored
+	// directories like node_modules. Tracked entries are always walked even
+	// when ignored, so modifications to them are still reported.
+	//
+	// It is the scope in effect at the root of the walk, normally
+	// gitignore.NewScope of gitignore.RootPatterns plus any patterns the
+	// caller supplies. The walk derives each directory's scope from the
+	// listing it already takes, so a .gitignore is opened only in directories
+	// actually visited and never below an excluded one, and an excluded
+	// directory stays authoritative for everything under it.
+	//
+	// Requires Index to be set: without an index there is no way to identify
+	// tracked entries, so the scope is treated as a no-op.
+	IgnoreScope *gitignore.Scope
+
+	// IgnoreCase skips the repository directory in any case, such as
+	// .GIT, as Git does under core.ignorecase, where on a
+	// case-insensitive filesystem such a name may be that directory.
+	// Without it only .git is skipped, and a .GIT is walked like any
+	// other entry, as Git lists it.
+	IgnoreCase bool
 }
 
 // The node represents a file or a directory in a billy.Filesystem. It
@@ -56,12 +73,20 @@ type node struct {
 	idx        *index.Index
 	idxMap     map[string]*index.Entry
 	// trackedDirs holds every directory path that has at least one entry
-	// in the index. It is populated only when IgnoreMatcher is set so the
+	// in the index. It is populated only when IgnoreScope is set so the
 	// walker can keep tracked entries even if their parent directory
 	// matches an ignore rule.
 	trackedDirs map[string]struct{}
 
 	options *Options
+
+	// scope is the ignore scope governing this node's entries. On a child it
+	// starts as the parent's scope and is replaced by this directory's own on
+	// the first calculateChildren, which is when the listing that reveals
+	// whether a .gitignore is present becomes available. scopeResolved tracks
+	// that transition; the root node is created already resolved.
+	scope         *gitignore.Scope
+	scopeResolved bool
 
 	path     string
 	hash     []byte
@@ -112,7 +137,7 @@ func NewRootNodeWithOptions(
 			idxMap[entry.Name] = entry
 		}
 
-		if options.IgnoreMatcher != nil {
+		if options.IgnoreScope != nil {
 			trackedDirs = make(map[string]struct{})
 			for _, entry := range options.Index.Entries {
 				for parent := path.Dir(entry.Name); parent != "." && parent != "/"; parent = path.Dir(parent) {
@@ -133,6 +158,10 @@ func NewRootNodeWithOptions(
 		trackedDirs: trackedDirs,
 		options:     &options,
 		isDir:       true,
+		// The root scope already accounts for the root's own ignore files, so
+		// it must not descend again.
+		scope:         options.IgnoreScope,
+		scopeResolved: true,
 	}
 }
 
@@ -198,8 +227,14 @@ func (n *node) calculateChildren() error {
 		return err
 	}
 
+	if err := n.resolveScope(files); err != nil {
+		return err
+	}
+
 	for _, file := range files {
-		if _, ok := ignore[file.Name()]; ok {
+		// The repository's own directory is skipped, compared as Git's
+		// fspathcmp does: in any case under core.ignorecase.
+		if n.isGitDir(file.Name()) {
 			continue
 		}
 
@@ -226,22 +261,72 @@ func (n *node) calculateChildren() error {
 	return nil
 }
 
+// isGitDir reports whether a listed name is the repository's own directory.
+func (n *node) isGitDir(name string) bool {
+	if n.options != nil && n.options.IgnoreCase {
+		return strings.EqualFold(name, ".git")
+	}
+	return name == ".git"
+}
+
+// resolveScope derives this directory's ignore scope from the listing just
+// taken for it. Deferring to this point is the whole benefit of the scoped
+// walk: whether a .gitignore exists is read off a listing the walk needed
+// anyway, the file is opened only in directories actually visited, and
+// Scope.Descend declines to open it at all below an excluded directory.
+func (n *node) resolveScope(files []iofs.DirEntry) error {
+	if n.scopeResolved {
+		return nil
+	}
+	n.scopeResolved = true
+
+	if n.scope == nil {
+		return nil
+	}
+
+	var readOwn func() ([]gitignore.Pattern, error)
+	for _, f := range files {
+		if f.Name() == gitignore.IgnoreFile && !f.IsDir() {
+			dir := n.pathComponents()
+			readOwn = func() ([]gitignore.Pattern, error) {
+				return gitignore.DirPatterns(n.fs, dir)
+			}
+			break
+		}
+	}
+
+	scope, err := n.scope.Descend(n.pathComponents(), readOwn)
+	if err != nil {
+		return err
+	}
+	n.scope = scope
+
+	return nil
+}
+
+func (n *node) pathComponents() []string {
+	if n.path == "" {
+		return nil
+	}
+	return strings.Split(n.path, "/")
+}
+
 // shouldSkipIgnored reports whether the child entry of n with the given
-// name should be skipped because it matches the configured ignore matcher
+// name should be skipped because it matches the ignore scope in effect
 // AND has no entry in the index. Tracked entries are never skipped so
 // modifications to them are still reported.
 func (n *node) shouldSkipIgnored(name string, isDir bool) bool {
-	if n.options == nil || n.options.IgnoreMatcher == nil {
+	if n.options == nil || n.options.IgnoreScope == nil {
 		return false
 	}
 	// Without an index we cannot prove that a subtree contains no tracked
 	// entries, so refuse to skip. This matches the documented contract on
-	// Options.IgnoreMatcher.
+	// Options.IgnoreScope.
 	if n.idxMap == nil {
 		return false
 	}
 	childPath := path.Join(n.path, name)
-	if !n.options.IgnoreMatcher.Match(strings.Split(childPath, "/"), isDir) {
+	if !n.scope.Match(strings.Split(childPath, "/"), isDir) {
 		return false
 	}
 	// An entry whose own path is in the index is tracked, regardless of
@@ -268,6 +353,10 @@ func (n *node) newChildNode(file os.FileInfo) (*node, error) {
 		idxMap:      n.idxMap,
 		trackedDirs: n.trackedDirs,
 		options:     n.options,
+
+		// The child inherits this directory's scope and resolves its own on
+		// its first listing.
+		scope: n.scope,
 
 		path:    path,
 		isDir:   file.IsDir(),
@@ -354,6 +443,14 @@ func (n *node) metadataMatches(entry *index.Entry) bool {
 	return true
 }
 
+// objectFormat returns the object format n's hash is computed in.
+func (n *node) objectFormat() format.ObjectFormat {
+	if n.options == nil || n.options.ObjectFormat == format.UnsetObjectFormat {
+		return format.SHA1
+	}
+	return n.options.ObjectFormat
+}
+
 func (n *node) doCalculateHashForRegular() plumbing.Hash {
 	f, err := n.fs.Open(n.path)
 	if err != nil {
@@ -361,7 +458,7 @@ func (n *node) doCalculateHashForRegular() plumbing.Hash {
 	}
 	defer func() { _ = f.Close() }()
 
-	h := plumbing.NewHasher(format.SHA1, plumbing.BlobObject, n.size)
+	h := plumbing.NewHasher(n.objectFormat(), plumbing.BlobObject, n.size)
 	var dst io.Writer = h
 
 	if n.options != nil && n.options.AutoCRLF {
@@ -396,7 +493,7 @@ func (n *node) doCalculateHashForSymlink() plumbing.Hash {
 		return plumbing.ZeroHash
 	}
 
-	h := plumbing.NewHasher(format.SHA1, plumbing.BlobObject, n.size)
+	h := plumbing.NewHasher(n.objectFormat(), plumbing.BlobObject, n.size)
 	if _, err := h.Write([]byte(target)); err != nil {
 		return plumbing.ZeroHash
 	}

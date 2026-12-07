@@ -6,12 +6,13 @@ import (
 	"fmt"
 	"io"
 	stdsync "sync"
+	"sync/atomic"
 
+	"github.com/go-git/go-git/v6/internal/sync"
 	"github.com/go-git/go-git/v6/plumbing"
 	format "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/storer"
 	"github.com/go-git/go-git/v6/utils/ioutil"
-	"github.com/go-git/go-git/v6/utils/sync"
 )
 
 var (
@@ -78,6 +79,7 @@ type Parser struct {
 	objectFormat format.ObjectFormat
 
 	checksum plumbing.Hash
+	size     atomic.Int64
 	m        stdsync.Mutex
 	parsed   bool
 }
@@ -215,14 +217,11 @@ func (p *Parser) Parse() (plumbing.Hash, error) {
 
 		case FooterSection:
 			p.checksum = data.Value().(plumbing.Hash)
+			p.size.Store(p.scanner.packSize)
 		}
 	}
 
-	err := p.scanner.Error()
-	if err != nil {
-		if errors.Is(err, io.EOF) && p.scanner.objects == 0 {
-			return plumbing.ZeroHash, ErrEmptyPackfile
-		}
+	if err := p.scanner.Error(); err != nil {
 		return plumbing.ZeroHash, err
 	}
 
@@ -241,6 +240,14 @@ func (p *Parser) Parse() (plumbing.Hash, error) {
 	}()
 
 	return p.checksum, p.onFooter(p.checksum)
+}
+
+// Size returns the length in bytes of the pack read by Parse, from its
+// signature through its trailing checksum. Data after the checksum is not
+// counted. Size returns 0 until Parse has read the checksum. It is safe to
+// call concurrently with Parse, including from an [Observer].
+func (p *Parser) Size() int64 {
+	return p.size.Load()
 }
 
 func (p *Parser) ensureContent(oh *ObjectHeader) error {
@@ -297,10 +304,14 @@ func (p *Parser) ensureContent(oh *ObjectHeader) error {
 //
 // Any REF-delta not reached through the depth-first walk has a base
 // outside this pack and is processed via the external-reference
-// placeholder path. An OFS-delta whose recorded negative offset does
-// not match any in-pack object header is rejected as malformed input.
+// placeholder path, after which the walk continues into its own delta
+// children, as canonical Git's fix_unresolved_deltas[2] does once it
+// has read the missing base. An OFS-delta whose recorded negative
+// offset does not match any in-pack object header is rejected as
+// malformed input.
 //
 // [1]: https://github.com/git/git/blob/v2.54.0/builtin/index-pack.c#L1103
+// [2]: https://github.com/git/git/blob/v2.54.0/builtin/index-pack.c#L1475
 func (p *Parser) resolveDeltas(ofsDeltas, refDeltas []*ObjectHeader) error {
 	// Map sizes correspond to the count of distinct parent offsets /
 	// hashes, not the count of delta entries. Real packs cluster many
@@ -368,6 +379,9 @@ func (p *Parser) resolveDeltas(ofsDeltas, refDeltas []*ObjectHeader) error {
 		}
 		if err := p.processDelta(d); err != nil {
 			return fmt.Errorf("processing ref-delta at offset %v: %w", d.Offset, err)
+		}
+		if err := visit(d); err != nil {
+			return err
 		}
 	}
 
@@ -459,11 +473,19 @@ func (oh *ObjectHeader) isDeltaOnDisk() bool {
 	return oh.Type.IsDelta() || oh.diskType.IsDelta()
 }
 
-// parentReader returns a [io.ReaderAt] for the decompressed contents
-// of the parent.
-func (p *Parser) parentReader(parent *ObjectHeader) (io.ReaderAt, error) {
+// parentReader returns a reader over the decompressed contents of the
+// parent, along with how many bytes it holds. The size is reported
+// separately because [io.ReaderAt] does not carry one, and callers
+// sizing work from the parent need the bytes actually available rather
+// than the size its header claims.
+func (p *Parser) parentReader(parent *ObjectHeader) (io.ReaderAt, int64, error) {
+	contents := func() (io.ReaderAt, int64, error) {
+		b := parent.content.Bytes()
+		return bytes.NewReader(b), int64(len(b)), nil
+	}
+
 	if parent.content != nil && parent.content.Len() > 0 {
-		return bytes.NewReader(parent.content.Bytes()), nil
+		return contents()
 	}
 
 	// If parent is a Delta object, the inflated object must come
@@ -487,7 +509,7 @@ func (p *Parser) parentReader(parent *ObjectHeader) (io.ReaderAt, error) {
 
 				_, err = ioutil.CopyBufferPool(parent.content, r)
 				if err == nil {
-					return bytes.NewReader(parent.content.Bytes()), nil
+					return contents()
 				}
 			}
 		}
@@ -497,12 +519,12 @@ func (p *Parser) parentReader(parent *ObjectHeader) (io.ReaderAt, error) {
 	// content offset, we won't be able to inflate via seeking through
 	// the packfile.
 	if !parent.externalRef && parent.ContentOffset == 0 {
-		return nil, plumbing.ErrObjectNotFound
+		return nil, 0, plumbing.ErrObjectNotFound
 	}
 
 	// Not a seeker data source, so avoid seeking the content.
 	if p.scanner.seeker == nil {
-		return nil, plumbing.ErrObjectNotFound
+		return nil, 0, plumbing.ErrObjectNotFound
 	}
 
 	if parent.content == nil {
@@ -512,17 +534,17 @@ func (p *Parser) parentReader(parent *ObjectHeader) (io.ReaderAt, error) {
 
 	err := p.scanner.inflateContent(parent.ContentOffset, parent.content, parent.Size)
 	if err != nil {
-		return nil, ErrReferenceDeltaNotFound
+		return nil, 0, ErrReferenceDeltaNotFound
 	}
-	return bytes.NewReader(parent.content.Bytes()), nil
+	return contents()
 }
 
-func (p *Parser) applyPatchBaseHeader(ota *ObjectHeader, delta io.Reader, target io.Writer, wh objectHeaderWriter) error {
+func (p *Parser) applyPatchBaseHeader(ota *ObjectHeader, delta *bytes.Buffer, target io.Writer, wh objectHeaderWriter) error {
 	if target == nil {
 		return fmt.Errorf("cannot apply patch against nil target")
 	}
 
-	parentContents, err := p.parentReader(ota.parent)
+	parentContents, parentSz, err := p.parentReader(ota.parent)
 	if err != nil {
 		return err
 	}
@@ -532,7 +554,7 @@ func (p *Parser) applyPatchBaseHeader(ota *ObjectHeader, delta io.Reader, target
 		typ = ota.parent.Type
 	}
 
-	sz, h, err := patchDeltaWriter(target, parentContents, delta, typ, wh, p.objectFormat)
+	sz, h, err := patchDeltaWriter(target, parentContents, parentSz, delta.Bytes(), typ, wh, p.objectFormat)
 	if err != nil {
 		return err
 	}

@@ -37,6 +37,10 @@ const (
 var ErrMissingURL = errors.New("URL field is required")
 
 // CloneOptions describes how a clone should be performed.
+//
+// References with unusable names are skipped. To diagnose skipped references,
+// enable [github.com/go-git/go-git/v6/utils/trace.General] with
+// [github.com/go-git/go-git/v6/utils/trace.SetTarget].
 type CloneOptions struct {
 	// The (possibly remote) repository URL to clone from.
 	URL string
@@ -118,18 +122,6 @@ const (
 	//
 	// This is the default option.
 	FastForwardMerge MergeStrategy = iota
-)
-
-// OrtMergeStrategyOption defines the merge strategy options for the ORT merge strategy, which can only resolve two heads using a 3-way merge algorithm.
-// Since Git v2.50.0, ORT is synonym of recursive.
-type OrtMergeStrategyOption int8
-
-const (
-	// TheirsMergeStrategy is a merge strategy option that auto-resolves the changes by accepting the incoming version of the changes.
-	TheirsMergeStrategy OrtMergeStrategyOption = iota
-
-	// OursMergeStrategy is a merge strategy option that auto-resolves the changes by accepting our version of the changes and rejecting the incoming changes.
-	OursMergeStrategy
 )
 
 // Validate validates the fields and sets the default values.
@@ -222,7 +214,11 @@ const (
 	NoTags = plumbing.NoTags
 )
 
-// FetchOptions describes how a fetch should be performed
+// FetchOptions describes how a fetch should be performed.
+//
+// References with unusable names are skipped. To diagnose skipped references,
+// enable [github.com/go-git/go-git/v6/utils/trace.General] with
+// [github.com/go-git/go-git/v6/utils/trace.SetTarget].
 type FetchOptions struct {
 	// Name of the remote to fetch from. Defaults to origin.
 	RemoteName string
@@ -587,7 +583,9 @@ type CommitOptions struct {
 	// len(Parents) is zero, the hash of HEAD reference is used.
 	Parents []plumbing.Hash
 	// Signer denotes a cryptographic signer to sign the commit with.
-	// A nil value here means the commit will not be signed.
+	// When nil, the commit is signed only if commit.gpgSign is enabled in the
+	// config. The registered ObjectSigner plugin is then used, and
+	// ErrNoObjectSigner is returned if there is none.
 	Signer Signer
 	// Amend will create a new commit object and replace the commit that HEAD currently
 	// points to. Cannot be used with All nor Parents.
@@ -682,7 +680,9 @@ type CreateTagOptions struct {
 	// ending in a newline.
 	Message string
 	// Signer denotes a cryptographic signer to sign the tag with.
-	// A nil value here means the tag will not be signed.
+	// When nil, the tag is signed only if tag.gpgSign is enabled in the
+	// config. The registered ObjectSigner plugin is then used, and
+	// ErrNoObjectSigner is returned if there is none.
 	Signer Signer
 }
 

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -66,7 +67,13 @@ type ObjectStorage struct {
 	// LazyIndex FindOffset calls do not block a concurrent
 	// Reindex on muI.Lock.
 	packs []packEntry
-	muI   sync.RWMutex
+	// muI protects index and packs. Every lookup takes it.
+	muI sync.RWMutex
+	// muIWriters serializes the writers of index and packs (Reindex, the
+	// pack writer, iterators, pack deletion), from their disk work to the
+	// update, so that a Reindex can't undo a concurrent change. muI is
+	// taken inside it.
+	muIWriters sync.Mutex
 
 	// indexSF coalesces concurrent first-readers so populateIndex
 	// runs once per cold-load even under thundering-herd contention.
@@ -242,6 +249,9 @@ func (s *ObjectStorage) requireIndex() error {
 		}
 		s.muI.RUnlock()
 
+		s.muIWriters.Lock()
+		defer s.muIWriters.Unlock()
+
 		local, entries, err := s.populateIndex()
 		if err != nil {
 			return nil, err
@@ -291,6 +301,9 @@ func (s *ObjectStorage) requireIndex() error {
 // the new slice.
 func (s *ObjectStorage) Reindex() error {
 	_, err, _ := s.indexSF.Do(reindexSFKey, func() (any, error) {
+		s.muIWriters.Lock()
+		defer s.muIWriters.Unlock()
+
 		local, entries, err := s.populateIndex()
 		if err != nil {
 			return nil, err
@@ -433,11 +446,32 @@ func (s *ObjectStorage) NewEncodedObject() plumbing.EncodedObject {
 
 // PackfileWriter returns a writer for creating a new packfile.
 func (s *ObjectStorage) PackfileWriter() (io.WriteCloser, error) {
+	return s.packfileWriter(func() (*dotgit.PackWriter, error) {
+		return s.dir.NewObjectPack()
+	})
+}
+
+// PromisorPackfileWriter returns a writer for creating a new packfile received
+// from a promisor remote, marking it so that the objects the remote filtered
+// out are understood to be promised rather than missing.
+func (s *ObjectStorage) PromisorPackfileWriter(marker string) (io.WriteCloser, error) {
+	return s.packfileWriter(func() (*dotgit.PackWriter, error) {
+		return s.dir.NewPromisorObjectPack(marker)
+	})
+}
+
+// PromisorObjectPacks returns the hashes of the packs that came from a promisor
+// remote.
+func (s *ObjectStorage) PromisorObjectPacks() ([]plumbing.Hash, error) {
+	return s.dir.PromisorObjectPacks()
+}
+
+func (s *ObjectStorage) packfileWriter(newPack func() (*dotgit.PackWriter, error)) (io.WriteCloser, error) {
 	if err := s.requireIndex(); err != nil {
 		return nil, err
 	}
 
-	w, err := s.dir.NewObjectPack()
+	w, err := newPack()
 	if err != nil {
 		return nil, err
 	}
@@ -447,6 +481,8 @@ func (s *ObjectStorage) PackfileWriter() (io.WriteCloser, error) {
 		if err != nil {
 			return
 		}
+		s.muIWriters.Lock()
+		defer s.muIWriters.Unlock()
 		s.muI.Lock()
 		if _, existed := s.index[h]; !existed {
 			// Copy-on-grow rather than append-in-place so any
@@ -543,23 +579,98 @@ func (s *ObjectStorage) HasEncodedObject(h plumbing.Hash) (err error) {
 }
 
 func (s *ObjectStorage) encodedObjectSizeFromUnpacked(h plumbing.Hash) (size int64, err error) {
+	_, size, err = s.unpackedHeader(h)
+	return size, err
+}
+
+// unpackedHeader returns the type and size in the header of the loose object
+// h, without reading its content.
+func (s *ObjectStorage) unpackedHeader(h plumbing.Hash) (typ plumbing.ObjectType, size int64, err error) {
 	f, err := s.dir.Object(h)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return 0, plumbing.ErrObjectNotFound
+			return plumbing.InvalidObject, 0, plumbing.ErrObjectNotFound
 		}
 
-		return 0, err
+		return plumbing.InvalidObject, 0, err
 	}
+	// The objfile.Reader closes only its zlib stream.
+	defer ioutil.CheckClose(f, &err)
 
 	r, err := objfile.NewReader(f, s.options.ObjectFormat)
 	if err != nil {
-		return 0, err
+		return plumbing.InvalidObject, 0, err
 	}
 	defer ioutil.CheckClose(r, &err)
 
-	_, size, err = r.Header()
-	return size, err
+	return r.Header()
+}
+
+// maxExternalBases bounds how many REF_DELTA bases outside their own packfile
+// EncodedObjectType follows for one object, so that packfiles whose deltas
+// name each other's objects in a cycle cannot make it loop. Each hop walks a
+// chain of up to 4,096 headers in its packfile, so the bound is kept small:
+// git completes a thin pack before storing it and the packfile writer here
+// refuses one, so such bases only come from a packfile placed by other means.
+const maxExternalBases = 8
+
+// EncodedObjectType returns the type of the object with the given hash,
+// reading only object headers: a packed delta's type is its base's, found
+// without inflating either, wherever the base is stored.
+func (s *ObjectStorage) EncodedObjectType(h plumbing.Hash) (plumbing.ObjectType, error) {
+	for range maxExternalBases + 1 {
+		typ, err := s.encodedObjectType(h)
+		var ext *packfile.ExternalBaseError
+		if !errors.As(err, &ext) {
+			return typ, err
+		}
+		h = ext.Base
+	}
+	return plumbing.InvalidObject, fmt.Errorf("%w: more than %d delta bases outside their packfile",
+		packfile.ErrMalformedPackfile, maxExternalBases)
+}
+
+// encodedObjectType returns the type of the object h as EncodedObjectType
+// does, or an [*packfile.ExternalBaseError] naming the base whose type it is
+// when h is a packed delta of an object outside its packfile.
+func (s *ObjectStorage) encodedObjectType(h plumbing.Hash) (typ plumbing.ObjectType, err error) {
+	// Routed as EncodedObjectSize is.
+	idxErr := s.requireIndex()
+	if idxErr == nil {
+		if pack, idx, offset := s.findObjectInPackfile(h); !pack.IsZero() {
+			if cached, ok := s.objectCache.Get(h); ok {
+				return cached.Type(), nil
+			}
+			p, perr := s.packfile(idx, pack)
+			if perr != nil {
+				return plumbing.InvalidObject, perr
+			}
+			// Each Packfile holds a reference to the pack until closed.
+			defer ioutil.CheckClose(p, &err)
+			typ, err = p.GetTypeByOffset(offset)
+			if !errors.Is(err, plumbing.ErrObjectNotFound) {
+				return typ, err
+			}
+			// Membership claimed the hash but the pack lost it: fall
+			// through to loose and alternates.
+		}
+	}
+
+	typ, _, err = s.unpackedHeader(h)
+	if err == nil {
+		return typ, nil
+	}
+	if !errors.Is(err, plumbing.ErrObjectNotFound) {
+		return plumbing.InvalidObject, err
+	}
+	if idxErr != nil {
+		return plumbing.InvalidObject, idxErr
+	}
+
+	// An alternate follows its own bases.
+	return findInAlternates(s, func(alt *ObjectStorage) (plumbing.ObjectType, error) {
+		return alt.EncodedObjectType(h)
+	})
 }
 
 func (s *ObjectStorage) packfile(idx idxfile.Index, pack plumbing.Hash) (*packfile.Packfile, error) {
@@ -592,6 +703,8 @@ func (s *ObjectStorage) EncodedObjectSize(h plumbing.Hash) (size int64, err erro
 			if perr != nil {
 				return 0, perr
 			}
+			// Each Packfile holds a reference to the pack until closed.
+			defer ioutil.CheckClose(p, &err)
 			size, err = p.GetSizeByOffset(offset)
 			if err == nil {
 				return size, nil
@@ -1005,8 +1118,35 @@ func (s *ObjectStorage) buildPackfileIters(
 				return nil, err
 			}
 			s.muI.RLock()
-			idx := s.index[h]
+			idx, ok := s.index[h]
 			s.muI.RUnlock()
+			if !ok {
+				// The pack was added externally after the index was
+				// loaded: load its idx and install it, so that later
+				// lookups find its objects too. Check again under
+				// muIWriters: someone may have installed it meanwhile.
+				s.muIWriters.Lock()
+				s.muI.RLock()
+				idx, ok = s.index[h]
+				s.muI.RUnlock()
+				if !ok {
+					idx, err = s.loadIdx(h)
+					if err != nil {
+						s.muIWriters.Unlock()
+						_ = pack.Close()
+						return nil, err
+					}
+					// Copy-on-grow, as in packfileWriter's Notify.
+					s.muI.Lock()
+					next := make([]packEntry, len(s.packs)+1)
+					copy(next, s.packs)
+					next[len(s.packs)] = packEntry{h: h, idx: idx}
+					s.packs = next
+					s.index[h] = idx
+					s.muI.Unlock()
+				}
+				s.muIWriters.Unlock()
+			}
 			return newPackfileIter(
 				s.dir.Fs(), pack, t, seen, idx,
 				s.objectCache, false, h.Size(),
@@ -1138,15 +1278,28 @@ func (s *ObjectStorage) ObjectPacks() ([]plumbing.Hash, error) {
 }
 
 // DeleteOldObjectPackAndIndex removes a pack and its index if older than t.
-// Also drops the in-memory s.index map entry and the matching s.packs
-// slice entry for the removed pack so subsequent routing decisions in
-// findObjectInPackfile no longer claim membership for a hash that
-// lives only in the now-deleted pack. If the MRU hint pointed at the
+// Once the pack is gone from disk, also drops the in-memory s.index map
+// entry and the matching s.packs slice entry so subsequent routing
+// decisions in findObjectInPackfile no longer claim membership for a hash
+// that lived only in the deleted pack. If the MRU hint pointed at the
 // deleted slot, invalidate it.
 func (s *ObjectStorage) DeleteOldObjectPackAndIndex(h plumbing.Hash, t time.Time) error {
+	s.muIWriters.Lock()
+	defer s.muIWriters.Unlock()
+
 	if err := s.dir.DeleteOldObjectPackAndIndex(h, t); err != nil {
 		return err
 	}
+
+	// The pack outlives the call when it is too new to delete, or when it is
+	// also stored under a name other than pack-<hash>, which is left in place.
+	// When the listing fails, the entry is dropped as if the pack were gone,
+	// since keeping it for a deleted pack would route reads to missing files.
+	packs, err := s.dir.ObjectPacks()
+	if err == nil && slices.Contains(packs, h) {
+		return nil
+	}
+
 	s.muI.Lock()
 	defer s.muI.Unlock()
 

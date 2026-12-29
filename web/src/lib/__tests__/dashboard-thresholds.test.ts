@@ -312,3 +312,7 @@ describe('dbHealthVariant', () => {
     );
   });
 });
+
+it("flags high findings even without a critical finding", () => {
+  expect(scanFindingsVariant(0, false, { high: 1 })).toBe("warning");
+});

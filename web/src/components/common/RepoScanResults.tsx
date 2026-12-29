@@ -5,7 +5,7 @@
  * Per-row rendering:
  *  - artifact_id shortened to a fingerprint
  *  - status badge (done / scanning / failed)
- *  - severity counts (critical..low) as compact badges
+ *  - severity counts (critical through unknown)
  *  - finished_at timestamp
  *
  * Empty / loading / failure states are handled inline so the parent tab
@@ -16,7 +16,6 @@ import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   RefreshCw,
-  ShieldCheck,
   ShieldAlert,
   ShieldX,
   Clock,
@@ -37,8 +36,10 @@ import {
   DialogDescription,
   DialogFooter,
 } from '@/components/ui/dialog';
-import { useRepoScans, useRescanRepo, usePruneScans, useMe } from '@/api/queries';
+import { useRepoScans, useRescanRepo, usePruneScans } from '@/api/queries';
+import { useRoleFor } from '@/hooks/useAuth';
 import { formatDate } from '@/lib/format';
+import { parseScanSummary } from '@/lib/scan-report';
 import { ApiError } from '@/api/client';
 import type { Scan } from '@/api/types';
 
@@ -46,24 +47,6 @@ interface RepoScanResultsProps {
   projectName: string;
   repoType: string;
   repoName: string;
-}
-
-interface SeverityCounts {
-  critical: number;
-  high: number;
-  medium: number;
-  low: number;
-  unknown: number;
-}
-
-function parseSummary(json: string): SeverityCounts {
-  const zero: SeverityCounts = { critical: 0, high: 0, medium: 0, low: 0, unknown: 0 };
-  if (!json) return zero;
-  try {
-    return { ...zero, ...JSON.parse(json) };
-  } catch {
-    return zero;
-  }
 }
 
 function shortDigest(s: string): string {
@@ -98,22 +81,18 @@ function summarizeScanError(raw: string): string {
   return 'Scan failed.';
 }
 
-function StatusBadge({ scan }: { scan: Scan }) {
+function StatusBadge({ scan, counts }: { scan: Scan; counts: ReturnType<typeof parseScanSummary> }) {
   if (scan.status === 'done') {
-    const counts = parseSummary(scan.severity_summary_json);
-    const total = counts.critical + counts.high + counts.medium + counts.low + counts.unknown;
-    if (total === 0) {
-      return (
-        <Badge variant="outline" className="bg-teal-500/10 text-teal-600 border-teal-500/20 dark:text-teal-400">
-          <ShieldCheck className="mr-1 size-3" />
-          Clean
-        </Badge>
-      );
+    if (!counts) return <Badge variant="outline">Summary unavailable</Badge>;
+    // Docker indexes and attestations may have been skipped. The API also
+    // records those as done with zero findings, so avoid a clean verdict.
+    if (Object.values(counts).every((n) => n === 0)) {
+      return <Badge variant="outline">No findings reported</Badge>;
     }
     return (
       <Badge variant="outline" className="bg-amber-500/10 text-amber-600 border-amber-500/20 dark:text-amber-400">
         <ShieldAlert className="mr-1 size-3" />
-        Done
+        Findings
       </Badge>
     );
   }
@@ -139,8 +118,8 @@ function StatusBadge({ scan }: { scan: Scan }) {
   );
 }
 
-function CountCell({ label, value, className }: { label: string; value: number; className: string }) {
-  if (value === 0) {
+function CountCell({ label, value, className }: { label: string; value?: number; className: string }) {
+  if (!value) {
     return <span className="text-muted-foreground">—</span>;
   }
   return (
@@ -180,25 +159,23 @@ const PAGE_SIZE = 100;
 export function RepoScanResults({ projectName, repoType, repoName }: RepoScanResultsProps) {
   // Paginated list: bump `limit` as the user clicks "Load more".
   const [limit, setLimit] = useState(PAGE_SIZE);
-  const { data: scans, isLoading, isError } = useRepoScans(projectName, repoType, repoName, {
+  const { data: scans, isLoading, isError, refetch } = useRepoScans(projectName, repoType, repoName, {
     limit,
   });
-  const { data: me } = useMe();
+  const role = useRoleFor(projectName);
   const rescan = useRescanRepo(projectName, repoType, repoName);
   const prune = usePruneScans(projectName, repoType, repoName);
   const [pruneOpen, setPruneOpen] = useState(false);
-  // Track which date groups the user has opened. Closed by default so a
-  // repo with years of scan history doesn't render as a wall of rows.
-  const [openGroups, setOpenGroups] = useState<Set<string>>(new Set());
+  // Open the newest day until the user chooses which days to inspect.
+  const [openGroups, setOpenGroups] = useState<Set<string> | null>(null);
 
   const rows = useMemo(() => scans ?? [], [scans]);
   const hasMore = rows.length >= limit;
   // Git, Go, npm and Maven repos don't have scannable artifacts (git
   // serves refs; go/npm/maven artifacts are never scanned). Rendering
-  // the button there would 400 on click — hide it instead. Everyone
-  // else gets the button (server enforces the real permission check).
+  // the button there would 400 on click. Both actions require update access.
   const NEVER_SCANNED = ['git', 'go', 'npm', 'maven'];
-  const canRescan = !NEVER_SCANNED.includes(repoType) && !!me;
+  const canRescan = !NEVER_SCANNED.includes(repoType) && role === 'maintainer';
 
   // Group scans by day key; preserves per-group ordering (newest first
   // because the API already sorts by id DESC, which correlates with
@@ -268,7 +245,7 @@ export function RepoScanResults({ projectName, repoType, repoName }: RepoScanRes
 
   const toggleGroup = (key: string) => {
     setOpenGroups((prev) => {
-      const next = new Set(prev);
+      const next = new Set(prev ?? [groups[0][0]]);
       if (next.has(key)) {
         next.delete(key);
       } else {
@@ -287,7 +264,7 @@ export function RepoScanResults({ projectName, repoType, repoName }: RepoScanRes
           row per artifact.
         </p>
       </div>
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <Button
           variant="outline"
           size="sm"
@@ -366,6 +343,7 @@ export function RepoScanResults({ projectName, repoType, repoName }: RepoScanRes
         <div className="flex items-center justify-center gap-2 py-12 text-sm text-destructive">
           <ShieldX className="size-4" />
           Failed to load scans.
+          <Button size="sm" variant="outline" onClick={() => void refetch()}>Retry</Button>
         </div>
         {pruneDialog}
       </div>
@@ -381,8 +359,11 @@ export function RepoScanResults({ projectName, repoType, repoName }: RepoScanRes
           <div>
             <h3 className="text-sm font-semibold">No scans yet</h3>
             <p className="text-xs text-muted-foreground">
-              Scans are enqueued automatically when an artifact is uploaded. Use
-              the button above to scan existing artifacts now.
+              {NEVER_SCANNED.includes(repoType)
+                ? 'Scanning is unavailable for this repository type.'
+                : canRescan
+                  ? 'Select Rescan all to scan the artifacts in this repository.'
+                  : 'A repository maintainer can start a scan.'}
             </p>
           </div>
         </div>
@@ -395,8 +376,8 @@ export function RepoScanResults({ projectName, repoType, repoName }: RepoScanRes
     <div className="py-2">
       {header}
       <div className="space-y-2">
-        {groups.map(([key, groupRows]) => {
-          const isOpen = openGroups.has(key);
+        {groups.map(([key, groupRows], index) => {
+          const isOpen = openGroups?.has(key) ?? index === 0;
           return (
             <div key={key} className="rounded-md border">
               <button
@@ -461,7 +442,7 @@ function ScanRowsTable({
 }) {
   return (
     <div className="overflow-x-auto border-t">
-      <table className="w-full text-sm">
+      <table className="w-full text-sm tabular-nums">
           <thead className="border-b">
             <tr className="text-left text-xs font-medium text-muted-foreground">
               <th className="px-3 py-2">Artifact</th>
@@ -472,72 +453,62 @@ function ScanRowsTable({
               <th className="px-3 py-2 text-right">Low</th>
               <th className="px-3 py-2 text-right">Unknown</th>
               <th className="px-3 py-2">Finished</th>
-              <th className="px-3 py-2 text-right">Report</th>
             </tr>
           </thead>
           <tbody>
             {rows.map((scan) => {
-              const counts = parseSummary(scan.severity_summary_json);
+              const counts = parseScanSummary(scan.severity_summary_json);
               const failureSummary =
                 scan.status === 'failed' ? summarizeScanError(scan.last_error) : null;
               return (
                 <tr key={scan.id} className="border-b last:border-0 hover:bg-muted/30">
                   <td className="px-3 py-2">
                     <div className="flex flex-col">
-                      <span className="font-mono text-xs" title={scan.artifact_id}>
+                      <Link
+                        to={`/projects/${encodeURIComponent(projectName)}/${encodeURIComponent(repoType)}/${encodeURIComponent(repoName)}/scans/${scan.id}`}
+                        className="font-mono text-xs underline underline-offset-2"
+                        title={scan.artifact_id}
+                      >
                         {shortDigest(scan.artifact_id)}
-                      </span>
+                      </Link>
                       <span className="text-xs text-muted-foreground">{scan.artifact_kind}</span>
                     </div>
                   </td>
                   <td className="px-3 py-2">
-                    <StatusBadge scan={scan} />
+                    <StatusBadge scan={scan} counts={counts} />
                     {failureSummary && (
                       <p className="mt-1 max-w-xl text-xs text-destructive">{failureSummary}</p>
                     )}
                   </td>
                   <td className="px-3 py-2 text-right">
-                    <CountCell label="Critical" value={counts.critical} className="font-medium text-destructive" />
+                    <CountCell label="Critical" value={counts?.critical} className="font-semibold text-destructive" />
                   </td>
                   <td className="px-3 py-2 text-right">
                     <CountCell
                       label="High"
-                      value={counts.high}
-                      className="font-medium text-orange-600 dark:text-orange-400"
+                      value={counts?.high}
+                      className="font-semibold text-orange-600 dark:text-orange-400"
                     />
                   </td>
                   <td className="px-3 py-2 text-right">
                     <CountCell
                       label="Medium"
-                      value={counts.medium}
-                      className="font-medium text-amber-600 dark:text-amber-400"
+                      value={counts?.medium}
+                      className="font-semibold text-amber-600 dark:text-amber-400"
                     />
                   </td>
                   <td className="px-3 py-2 text-right">
                     <CountCell
                       label="Low"
-                      value={counts.low}
-                      className="font-medium text-teal-600 dark:text-teal-400"
+                      value={counts?.low}
+                      className="font-semibold text-teal-600 dark:text-teal-400"
                     />
                   </td>
                   <td className="px-3 py-2 text-right">
-                    <CountCell label="Unknown" value={counts.unknown} className="font-medium text-muted-foreground" />
+                    <CountCell label="Unknown" value={counts?.unknown} className="font-semibold text-muted-foreground" />
                   </td>
                   <td className="px-3 py-2 text-xs text-muted-foreground">
                     {scan.finished_at ? formatDate(scan.finished_at) : '—'}
-                  </td>
-                  <td className="px-3 py-2 text-right">
-                    {scan.status === 'done' ? (
-                      <Link
-                        to={`/projects/${encodeURIComponent(projectName)}/${encodeURIComponent(repoType)}/${encodeURIComponent(repoName)}/scans/${scan.id}`}
-                        className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
-                      >
-                        <ShieldAlert className="size-3.5" />
-                        Open
-                      </Link>
-                    ) : (
-                      <span className="text-xs text-muted-foreground">—</span>
-                    )}
                   </td>
                 </tr>
               );

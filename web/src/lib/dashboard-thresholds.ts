@@ -94,6 +94,7 @@ export function failuresVariant(
 export interface ScanFindingsOverrides {
   /** Upper bound (inclusive) of the warning bucket for critical count. Default 5. */
   warnUpper?: number;
+  high?: number;
 }
 
 /**
@@ -101,7 +102,7 @@ export interface ScanFindingsOverrides {
  * flag to a StatusVariant.
  *
  *   neverScanned == true        → disabled (scan pipeline hasn't run yet)
- *   currentCritical == 0        → healthy
+ *   currentCritical == 0        → warning for high findings, otherwise healthy
  *   currentCritical <= warnUpper → warning (default warnUpper: 5)
  *   currentCritical >  warnUpper → failure
  */
@@ -112,7 +113,7 @@ export function scanFindingsVariant(
 ): StatusVariant {
   if (neverScanned) return 'disabled';
   const warnUpper = overrides.warnUpper ?? 5;
-  if (currentCritical === 0) return 'healthy';
+  if (currentCritical === 0) return (overrides.high ?? 0) > 0 ? 'warning' : 'healthy';
   if (currentCritical <= warnUpper) return 'warning';
   return 'failure';
 }

@@ -4,8 +4,7 @@
  */
 
 import { useState, useMemo } from 'react';
-import { useParams } from 'react-router-dom';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { Link, useParams } from 'react-router-dom';
 import {
   Download,
   Loader2,
@@ -16,11 +15,9 @@ import {
   Tag,
   ArrowRightLeft,
   Terminal,
-  ShieldAlert,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
-import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
@@ -32,7 +29,9 @@ import {
   DialogFooter,
 } from '@/components/ui/dialog';
 import { DataTable, type ColumnDef, type SortState } from '@/components/common/DataTable';
-import { SeverityBadge } from '@/components/common/SeverityBadge';
+import { RepoContentList } from '@/components/common/RepoContentList';
+import { FirstScan } from '@/components/common/FirstScan';
+import { ContentScanBadge } from '@/components/common/ContentScanBadge';
 import { InlineSearch } from '@/components/common/InlineSearch';
 import { CopyButton } from '@/components/common/CopyButton';
 import { EmptyState } from '@/components/common/EmptyState';
@@ -44,14 +43,13 @@ import {
 import { RepoPageLayout } from './RepoPageLayout';
 import { formatBytes, formatDate } from '@/lib/format';
 import {
-  useRepoContent,
-  useRepoScans,
+  useRepoContentLoadMore,
   useRescanArtifact,
   usePromoteDockerTag,
   useDeleteDockerTag,
 } from '@/api/queries';
 import { useRoleFor } from '@/hooks/useAuth';
-import { api, ApiError, envelopeFromError, type ApiErrorEnvelope } from '@/api/client';
+import { ApiError, envelopeFromError, type ApiErrorEnvelope } from '@/api/client';
 import { ErrorEnvelopeRenderer } from '@/components/common/ErrorEnvelope';
 import { CloneImageDialog } from '@/components/CloneImageDialog';
 import type { Repo } from '@/api/types';
@@ -70,6 +68,7 @@ interface DockerTag {
   layer_count: number;
   severity_counts: Record<string, number>;
   latest_scan_id?: number;
+  platform_scans?: { digest: string; platform: string; scan_id: number; severity: string }[];
 }
 
 interface DockerRepoPageProps {
@@ -114,7 +113,8 @@ export function DockerRepoPage({ repo }: DockerRepoPageProps) {
   // shape the table renders. Scan status derives from the unified
   // scan_severity: '' = never scanned, 'scanning'/'failed' carry their own
   // status, everything else is a done scan.
-  const { data: artifactRows } = useRepoContent(projectName ?? '', 'docker', repo.name);
+  const content = useRepoContentLoadMore(projectName ?? '', 'docker', repo.name);
+  const artifactRows = content.items;
   const tags = useMemo<DockerTag[]>(() => {
     if (!artifactRows) return [];
     return artifactRows.map((row) => {
@@ -140,7 +140,8 @@ export function DockerRepoPage({ repo }: DockerRepoPageProps) {
         digest: String(extra.digest ?? ''),
         size: row.size_bytes,
         scan_status: scanStatus,
-        scan_severity: sev === 'scanning' || sev === 'failed' ? '' : sev,
+        scan_severity: sev,
+        platform_scans: extra.platform_scans as DockerTag['platform_scans'],
         cosign_signed: false, // surfaced separately once cosign rows are joined
         pushed_at: row.uploaded_at,
         latest_scan_id: row.latest_scan_id,
@@ -151,11 +152,7 @@ export function DockerRepoPage({ repo }: DockerRepoPageProps) {
       };
     });
   }, [artifactRows]);
-  const artifactsCount = tags.length;
-  const { data: scansData } = useRepoScans(projectName ?? '', 'docker', repo.name);
-  const scansCount = scansData?.length ?? 0;
-  const [rescanError, setRescanError] = useState<ApiErrorEnvelope | null>(null);
-  const qc = useQueryClient();
+  const scanPath = '/projects/' + [projectName ?? '', repo.type, repo.name].map(encodeURIComponent).join('/') + '/scans/';
   // Per-row rescan. Docker keys on the manifest digest — docker_tags has no
   // integer PK so listDockerContent returns id=0 for every row; the REST
   // endpoint accepts a URL-encoded digest (see commits 6e998b2 + f2a1523).
@@ -178,38 +175,6 @@ export function DockerRepoPage({ repo }: DockerRepoPageProps) {
       setRescanningDigest(null);
     }
   };
-  const rescanMutation = useMutation({
-    mutationFn: async () => {
-      if (!artifactRows || artifactRows.length === 0) {
-        throw new Error('no artifacts to scan');
-      }
-      // Docker scans key on the manifest digest, not a surrogate DB id
-      // (docker_tags has no integer PK — the content endpoint returns
-      // id=0 for every row). Use first.extra.digest so the rescan
-      // endpoint enqueues `artifact_id=<digest>` instead of the literal
-      // string "0" which then fails "manifest 0 not found in repo".
-      const first = artifactRows[0];
-      const digest = String(
-        (first.extra as Record<string, unknown> | undefined)?.digest ?? '',
-      );
-      if (!digest) {
-        throw new Error('no digest on first artifact');
-      }
-      return api.post<void>(
-        `/projects/${encodeURIComponent(projectName ?? '')}/repos/docker/${encodeURIComponent(repo.name)}/artifacts/${encodeURIComponent(digest)}/rescan`,
-        {},
-      );
-    },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['repo-scans', projectName ?? '', 'docker', repo.name] });
-      toast.success('Scan queued. Results will appear shortly.');
-      setRescanError(null);
-    },
-    onError: (err) => {
-      setRescanError(envelopeFromError(err, 'Failed to start scan.'));
-    },
-  });
-
   const filteredTags = useMemo(() => {
     if (!filter) return tags;
     const q = filter.toLowerCase();
@@ -225,6 +190,7 @@ export function DockerRepoPage({ repo }: DockerRepoPageProps) {
     {
       id: 'tag',
       name: 'Image:Tag',
+      sortValue: (row) => row.image + ':' + row.tag,
       sortable: true,
       render: (row) => {
         const label = row.image ? `${row.image}:${row.tag}` : row.tag;
@@ -249,20 +215,13 @@ export function DockerRepoPage({ repo }: DockerRepoPageProps) {
     {
       id: 'scan_severity',
       name: 'Scan Status',
+      sortValue: (row) => ['critical', 'high', 'medium', 'low', 'unknown', 'failed', 'scanning', 'clean', ''].indexOf(row.scan_severity),
       sortable: true,
-      render: (row) =>
-        row.scan_status === 'done' ? (
-          <SeverityBadge severity={row.scan_severity || 'unknown'} />
-        ) : row.scan_status === 'pending' || row.scan_status === 'running' ? (
-          <Badge variant="outline" className="text-xs">
-            <RefreshCw className="mr-1 size-3 animate-spin" />
-            Scanning
-          </Badge>
-        ) : (
-          <Badge variant="outline" className="text-xs text-muted-foreground">
-            Not scanned
-          </Badge>
-        ),
+      render: (row) => row.latest_scan_id ? (
+        <Link to={scanPath + row.latest_scan_id} aria-label={`Open scan for ${row.image}:${row.tag}`}>
+          <ContentScanBadge severity={row.scan_severity} />
+        </Link>
+      ) : <ContentScanBadge severity={row.scan_severity} />,
     },
     {
       id: 'pushed_at',
@@ -294,6 +253,7 @@ export function DockerRepoPage({ repo }: DockerRepoPageProps) {
       name: '',
       className: 'w-28 text-right',
       render: (row) => {
+        if (!canScan) return null;
         const busy =
           rescanningDigest === row.digest || row.scan_status === 'running';
         return (
@@ -327,11 +287,12 @@ export function DockerRepoPage({ repo }: DockerRepoPageProps) {
           <button
             className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-destructive-foreground hover:bg-destructive/10"
             title="Delete tag"
+            aria-label="Delete tag"
             onClick={() => {
               setDeleteError(null);
               setTagPendingDelete(row.tag);
             }}
-            disabled={deleteTagMut.isPending}
+            disabled={!isMaintainer || deleteTagMut.isPending}
           >
             <Trash2 className="size-3.5" />
           </button>
@@ -345,11 +306,11 @@ export function DockerRepoPage({ repo }: DockerRepoPageProps) {
       <div className="space-y-4">
         {/* Actions bar */}
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => setCloneOpen(true)}>
+          <Button variant="outline" size="sm" disabled={!isMaintainer} onClick={() => setCloneOpen(true)}>
             <Download className="mr-1.5 size-4" />
             Pull External
           </Button>
-          <Button variant="outline" size="sm" onClick={() => setPromoteOpen(true)}>
+          <Button variant="outline" size="sm" disabled={!isMaintainer} onClick={() => setPromoteOpen(true)}>
             <ArrowRightLeft className="mr-1.5 size-4" />
             Promote / Retag
           </Button>
@@ -363,27 +324,8 @@ export function DockerRepoPage({ repo }: DockerRepoPageProps) {
           className="max-w-sm"
         />
 
-        {/* Repo has artifacts but no scan results yet */}
-        {artifactsCount > 0 && scansCount === 0 && (
-          <>
-            <EmptyState
-              icon={ShieldAlert}
-              title="No scan results yet"
-              description="Run a scan to see vulnerability findings for this repository."
-              primaryCTA={{
-                label: 'Run first scan',
-                onClick: () => rescanMutation.mutate(),
-                disabled: !canScan || rescanMutation.isPending,
-                disabledHint: 'Maintainer role required',
-              }}
-            />
-            {rescanError && (
-              <ErrorEnvelopeRenderer envelope={rescanError} mode="inline" />
-            )}
-          </>
-        )}
-
-        {/* Tag table — empty state when no artifacts yet */}
+        {tags.length > 0 && <FirstScan projectName={projectName ?? ''} repo={repo} />}
+        <RepoContentList content={content} unit="tags">
         {tags.length === 0 ? (
           canUpload ? (
             <EmptyState
@@ -430,6 +372,21 @@ export function DockerRepoPage({ repo }: DockerRepoPageProps) {
                   fields={[
                     { label: 'Image', value: row.image || <em>(unset)</em> },
                     { label: 'Tag', value: row.tag },
+                    ...(row.platform_scans?.some((scan) => scan.scan_id > 0) ? [{
+                      label: 'Platform reports',
+                      value: (
+                        <ul className="space-y-1">
+                          {row.platform_scans.filter((scan) => scan.scan_id > 0).map((scan) => (
+                            <li key={scan.digest}>
+                              <Link to={scanPath + scan.scan_id} className="inline-flex items-center gap-2 text-primary hover:underline">
+                                {scan.platform || scan.digest}
+                                <ContentScanBadge severity={scan.severity} />
+                              </Link>
+                            </li>
+                          ))}
+                        </ul>
+                      ),
+                    }] : []),
                     {
                       label: 'Digest',
                       value: <ArtifactDigest value={row.digest} />,
@@ -443,16 +400,13 @@ export function DockerRepoPage({ repo }: DockerRepoPageProps) {
                     status: row.scan_status,
                     counts: row.severity_counts,
                   }}
-                  scanReportURL={
-                    row.latest_scan_id
-                      ? `/projects/${encodeURIComponent(projectName ?? '')}/${encodeURIComponent(repo.type)}/${encodeURIComponent(repo.name)}/scans/${row.latest_scan_id}`
-                      : undefined
-                  }
+                  scanReportURL={row.latest_scan_id ? scanPath + row.latest_scan_id : undefined}
                 />
               );
             }}
           />
         )}
+        </RepoContentList>
       </div>
 
       {/* Pull External dialog — CloneImageDialog replaces the previous

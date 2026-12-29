@@ -3,6 +3,7 @@ package api_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -100,6 +101,18 @@ func seedScanProject(t *testing.T, s *testServer, userID int64, repoType string)
 	return "scanproj", "img", pid, rid
 }
 
+const testDockerImage = `{"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip"}]}`
+
+func seedScanManifest(t *testing.T, s *testServer, repoID int64, digest, body string) {
+	t.Helper()
+	if _, err := s.db.Writer.ExecContext(t.Context(),
+		`INSERT INTO docker_manifests(repo_id, digest, media_type, body, size_bytes)
+		 VALUES (?, ?, 'application/vnd.oci.image.manifest.v1+json', ?, ?)`,
+		repoID, digest, []byte(body), len(body)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestScansREST_Rescan_EnqueuesNewRow(t *testing.T) {
 	s := newScanRESTServer(t)
 	uid, pw := seedTestUser(t, s.db, "alice", "a@x", false, false)
@@ -108,6 +121,7 @@ func TestScansREST_Rescan_EnqueuesNewRow(t *testing.T) {
 		t.Fatalf("login code=%d", code)
 	}
 	proj, repo, _, repoID := seedScanProject(t, s, uid, "docker")
+	seedScanManifest(t, s, repoID, "sha256:abc", testDockerImage)
 
 	resp, body := s.do(t, "POST",
 		"/api/v1/projects/"+proj+"/repos/docker/"+repo+"/artifacts/sha256:abc/rescan",
@@ -142,23 +156,13 @@ func TestScansREST_RescanRepo_EnqueuesAllArtifacts(t *testing.T) {
 	cookie, _, _ := s.login(t, "alice", pw)
 	proj, repo, _, repoID := seedScanProject(t, s, uid, "docker")
 
-	// Seed two manifests so the handler has something to iterate.
+	// Only the two images are scannable.
 	ctx := context.Background()
-	if err := s.db.WriteTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO docker_manifests(repo_id, digest, media_type, body, size_bytes) VALUES (?, ?, 'application/vnd.oci.image.manifest.v1+json', ?, ?)`,
-			repoID, "sha256:aaa", []byte("{}"), 2,
-		); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx,
-			`INSERT INTO docker_manifests(repo_id, digest, media_type, body, size_bytes) VALUES (?, ?, 'application/vnd.oci.image.manifest.v1+json', ?, ?)`,
-			repoID, "sha256:bbb", []byte("{}"), 2,
-		)
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
+	seedScanManifest(t, s, repoID, "sha256:aaa", testDockerImage)
+	seedScanManifest(t, s, repoID, "sha256:bbb", testDockerImage)
+	seedScanManifest(t, s, repoID, "sha256:index", `{"manifests":[{"digest":"sha256:aaa"}]}`)
+	seedScanManifest(t, s, repoID, "sha256:attest", `{"layers":[{"mediaType":"application/vnd.in-toto+json"}]}`)
+	seedScanManifest(t, s, repoID, "sha256:empty", `{"layers":[]}`)
 
 	resp, body := s.do(t, "POST",
 		"/api/v1/projects/"+proj+"/repos/docker/"+repo+"/rescan",
@@ -181,6 +185,50 @@ func TestScansREST_RescanRepo_EnqueuesAllArtifacts(t *testing.T) {
 	}
 	if pending != 2 {
 		t.Fatalf("pending rows=%d want 2", pending)
+	}
+}
+
+func TestScansREST_Rescan_DockerIndex(t *testing.T) {
+	s := newScanRESTServer(t)
+	uid, pw := seedTestUser(t, s.db, "alice", "a@x", false, false)
+	cookie, _, _ := s.login(t, "alice", pw)
+	proj, repo, projectID, repoID := seedScanProject(t, s, uid, "docker")
+	otherRepo, err := s.deps.Repos.Create(t.Context(), projectID, "docker", "other", "", nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedScanManifest(t, s, otherRepo, "sha256:other", testDockerImage)
+	seedScanManifest(t, s, repoID, "sha256:amd64", testDockerImage)
+	seedScanManifest(t, s, repoID, "sha256:arm64", testDockerImage)
+	seedScanManifest(t, s, repoID, "sha256:metadata", `{"layers":[{"mediaType":"application/vnd.in-toto+json"}]}`)
+	seedScanManifest(t, s, repoID, "sha256:index", `{"manifests":[
+		{"digest":"sha256:amd64"},{"digest":"sha256:amd64"},{"digest":"sha256:arm64"},
+		{"digest":"sha256:other"},{"digest":"sha256:metadata"}]}`)
+	seedScanManifest(t, s, repoID, "sha256:empty", `{"manifests":[{"digest":"sha256:metadata"}]}`)
+	prefix := "/api/v1/projects/" + proj + "/repos/docker/" + repo + "/artifacts/sha256%3A"
+	for _, digest := range []string{"empty", "metadata"} {
+		resp, body := s.do(t, "POST", prefix+digest+"/rescan", cookie, nil)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("rescan %s code=%d body=%v", digest, resp.StatusCode, body)
+		}
+	}
+	resp, body := s.do(t, "POST", prefix+"index/rescan", cookie, nil)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("index rescan code=%d body=%v", resp.StatusCode, body)
+	}
+	ids, _ := body["scan_ids"].([]any)
+	if len(ids) != 2 || body["scan_id"] != ids[0] {
+		t.Fatalf("expected both scan IDs and a compatible scan_id, got %v", body)
+	}
+	var total, distinct int
+	if err := s.db.Reader.QueryRowContext(t.Context(),
+		`SELECT COUNT(*), COUNT(DISTINCT CASE WHEN artifact_id IN ('sha256:amd64','sha256:arm64')
+		 AND status='pending' AND id IN (?, ?) THEN artifact_id END) FROM scans WHERE repo_id=?`,
+		ids[0], ids[1], repoID).Scan(&total, &distinct); err != nil {
+		t.Fatal(err)
+	}
+	if total != 2 || distinct != 2 {
+		t.Fatalf("expected one scan per distinct local image, got %d of %d", distinct, total)
 	}
 }
 
@@ -357,7 +405,8 @@ func TestScansREST_CrossProjectAccessDenied(t *testing.T) {
 	aliceCookie, _, _ := s.login(t, "alice", alicePW)
 	bobCookie, _, _ := s.login(t, "bob", bobPW)
 
-	proj, repo, _, _ := seedScanProject(t, s, aliceID, "docker")
+	proj, repo, _, repoID := seedScanProject(t, s, aliceID, "docker")
+	seedScanManifest(t, s, repoID, "sha256:x", testDockerImage)
 
 	// Bob is NOT in scanproj; rescan must 403.
 	resp, _ := s.do(t, "POST",
@@ -403,6 +452,51 @@ func TestScansREST_ViewerCanReadButCannotMutateScans(t *testing.T) {
 		if resp.StatusCode != http.StatusForbidden {
 			t.Errorf("POST %s status=%d want 403 body=%v", path, resp.StatusCode, body)
 		}
+	}
+}
+
+func TestScansREST_PackageHistoryByRowID(t *testing.T) {
+	s := newScanRESTServer(t)
+	uid, pw := seedTestUser(t, s.db, "alice", "a@x", false, false)
+	cookie, _, _ := s.login(t, "alice", pw)
+	proj, _, projectID, _ := seedScanProject(t, s, uid, "docker")
+	for _, tc := range []struct{ kind, filename, insert string }{
+		{"rpm", "demo.rpm", `INSERT INTO rpm_packages(repo_id,filename,digest,name,version,release,arch) VALUES (?,?,'abc','demo','1','1','x86_64')`},
+		{"deb", "demo.deb", `INSERT INTO deb_packages(repo_id,filename,digest,package,version,architecture,suite_id) VALUES (?,?,'abc','demo','1','amd64',1)`},
+		{"pypi", "demo.whl", `INSERT INTO pypi_files(repo_id,filename,digest,project_normalized,version,kind) VALUES (?,?,'abc','demo','1','wheel')`},
+		{"helm", "demo.tgz", `INSERT INTO helm_charts(repo_id,filename,digest,name,version) VALUES (?,?,'abc','demo','1')`},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			repoID, err := s.deps.Repos.Create(t.Context(), projectID, tc.kind, "packages", "", nil, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.kind == "deb" {
+				if _, err := s.db.Writer.ExecContext(t.Context(),
+					`INSERT INTO apt_suites(id,repo_id,suite,component,architecture) VALUES (1,?,'stable','main','amd64')`,
+					repoID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			result, err := s.db.Writer.ExecContext(t.Context(), tc.insert, repoID, tc.filename)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id, _ := result.LastInsertId()
+			prefix := "/api/v1/projects/" + proj + "/repos/" + tc.kind + "/packages/artifacts/"
+			resp, payload := s.do(t, "POST", prefix+strconvI(id)+"/rescan", cookie, nil)
+			if resp.StatusCode != http.StatusAccepted {
+				t.Fatalf("rescan: %d %v", resp.StatusCode, payload)
+			}
+			for _, key := range []string{strconvI(id), tc.filename} {
+				resp, raw := s.doRaw(t, "GET", prefix+key+"/scans", cookie, nil)
+				var rows []map[string]any
+				if resp.StatusCode != http.StatusOK || json.Unmarshal(raw, &rows) != nil || len(rows) != 1 ||
+					rows[0]["id"] != payload["scan_id"] || rows[0]["artifact_id"] != tc.filename {
+					t.Fatalf("history for %s: %d %s", key, resp.StatusCode, raw)
+				}
+			}
+		})
 	}
 }
 
@@ -506,7 +600,8 @@ func TestScansREST_GetSBOMStreamsFile(t *testing.T) {
 func TestScansREST_Rescan_UserOwnedAPIKey_Accepted(t *testing.T) {
 	s := newScanRESTServer(t)
 	uid, _ := seedTestUser(t, s.db, "alice", "a@x", false, false)
-	proj, repo, _, _ := seedScanProject(t, s, uid, "docker")
+	proj, repo, _, repoID := seedScanProject(t, s, uid, "docker")
+	seedScanManifest(t, s, repoID, "sha256:abc", testDockerImage)
 
 	k, err := auth.GenerateAPIKey(auth.APIKeyKindUser)
 	if err != nil {

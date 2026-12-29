@@ -1,16 +1,4 @@
-/**
- * Dashboard page.
- * Row 1: Projects, Repositories, Users, Scan Findings (4 equal-height cards).
- * Row 2: Composition row — 3 user-visible cards (Storage / Recent
- *        Failures / Scan Findings Trend) + 3 admin-only cards (Background
- *        Jobs / TLS Certificate / Trivy Database) gated on is_super_admin.
- *        Each card renders a StatusBadge derived from dashboard-thresholds.ts
- *        pure functions; cold-load uses SkeletonCard; fetch errors surface
- *        via ErrorEnvelopeRenderer.
- * Row 3: Full-width storage breakdown with progress bar + per-repo list.
- * Row 4: Recent Activity + High-Severity Findings (with CVE details).
- */
-
+import { findingURL } from '@/lib/finding-url';
 import { Link } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import {
@@ -111,7 +99,7 @@ function storageStatusLabel(v: StatusVariant): string {
 function failuresStatusLabel(v: StatusVariant): string {
   switch (v) {
     case 'healthy':
-      return 'All clear';
+      return 'No recent failures';
     case 'warning':
       return 'Some failures';
     case 'failure':
@@ -121,17 +109,17 @@ function failuresStatusLabel(v: StatusVariant): string {
   }
 }
 
-// scanFindingsStatusLabel — Scan Findings Trend card copy.
+// Priority status reflects critical and high findings.
 function scanFindingsStatusLabel(v: StatusVariant): string {
   switch (v) {
     case 'healthy':
-      return 'All clear';
+      return 'No high or critical findings';
     case 'warning':
       return 'Action needed';
     case 'failure':
       return 'Critical findings';
     case 'disabled':
-      return 'No scans yet';
+      return 'No completed scans';
     default:
       return 'Unknown';
   }
@@ -254,7 +242,7 @@ export function DashboardPage() {
   const jobsQ = useAdminJobsSummary(isSuperAdmin);
   const tlsQ = useAdminTLSCurrent(isSuperAdmin);
   const trivyQ = useAdminTrivyDBStatus(isSuperAdmin);
-  // 7th composition card, super-admin only.
+  // Database health is available only to super-admins.
   // The refetchInterval inside useAdminDBHealth polls every 5 s while
   // data.running=true and stops the moment the server reports idle,
   // so the card's "Running…" label + spinner resolve without any
@@ -303,11 +291,8 @@ export function DashboardPage() {
   // Derived composition-card signals (undefined-safe; each card also
   // guards on isLoading / isError independently).
   const failuresData = countRecentFailures(data?.recent_activity);
-  // We have no first-class "never scanned" flag — treat the absence of
-  // any scan_findings object as "no scans yet". When we have a findings
-  // object with all zeros, it means scans ran and found nothing.
-  const neverScanned = !findings;
-  const criticalCount = findings?.critical ?? 0;
+  const neverScanned = !findings?.scanned;
+  const priorityStatus = scanFindingsVariant(findings?.critical ?? 0, neverScanned, { high: findings?.high });
 
   // Full-page loading state uses the canonical Skeleton* primitives.
   // Once any dashboard slice resolves, we fall through to the real layout
@@ -358,8 +343,13 @@ export function DashboardPage() {
 
   return (
     <div className="space-y-6">
+      {dashIsError && (
+        <ErrorEnvelopeRenderer mode="inline"
+          envelope={envelopeFromError(dashError, 'Unable to load dashboard data.')}
+          onRetry={() => void dashRefetch()} />
+      )}
       {/* Header */}
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <h1 className="text-[28px] font-semibold leading-tight">Dashboard</h1>
         <div className="flex gap-2">
           <Button variant="outline" size="sm" nativeButton={false} render={<Link to="/projects?create=1" />}>
@@ -408,7 +398,7 @@ export function DashboardPage() {
                   </div>
                 </CardHeader>
                 <CardContent>
-                  <p className="text-3xl font-bold tabular-nums">{card.value}</p>
+                  <p className="text-3xl font-bold tabular-nums">{dashIsError && !data ? '—' : card.value}</p>
                 </CardContent>
               </Card>
             )}
@@ -435,45 +425,115 @@ export function DashboardPage() {
                 </div>
               </CardHeader>
               <CardContent>
-                <p className="text-3xl font-bold tabular-nums">{totalFindings}</p>
-                {totalFindings > 0 && (
-                  <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1">
-                    {(findings?.critical ?? 0) > 0 && (
-                      <span className="flex items-center gap-1 text-sm">
-                        <SeverityBadge severity="critical" />
-                        <span className="tabular-nums">{findings!.critical}</span>
-                      </span>
+                <Link to="/findings" className="inline-flex items-baseline gap-3 hover:underline">
+                  <span className="text-3xl font-bold tabular-nums">{neverScanned ? '—' : totalFindings.toLocaleString()}</span>
+                  <span className="text-sm text-primary">View findings →</span>
+                </Link>
+                {findings && (
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    {(['critical', 'high', 'medium', 'low', 'unknown'] as const).map((level) =>
+                      findings[level] ? (
+                        <Link key={level} to={`/findings?severity=${level}`} className="inline-flex items-center gap-1 text-sm tabular-nums hover:underline">
+                          <SeverityBadge severity={level} /> {findings[level]}
+                        </Link>
+                      ) : null,
                     )}
-                    {(findings?.high ?? 0) > 0 && (
-                      <span className="flex items-center gap-1 text-sm">
-                        <SeverityBadge severity="high" />
-                        <span className="tabular-nums">{findings!.high}</span>
-                      </span>
-                    )}
-                    {(findings?.medium ?? 0) > 0 && (
-                      <span className="flex items-center gap-1 text-sm">
-                        <SeverityBadge severity="medium" />
-                        <span className="tabular-nums">{findings!.medium}</span>
-                      </span>
-                    )}
-                    {(findings?.low ?? 0) > 0 && (
-                      <span className="flex items-center gap-1 text-sm">
-                        <SeverityBadge severity="low" />
-                        <span className="tabular-nums">{findings!.low}</span>
-                      </span>
-                    )}
-                    {(findings?.unknown ?? 0) > 0 && (
-                      <span className="flex items-center gap-1 text-sm">
-                        <SeverityBadge severity="unknown" />
-                        <span className="tabular-nums">{findings!.unknown}</span>
-                      </span>
-                    )}
+                    {totalFindings === 0 && <span className="text-sm text-muted-foreground">
+                      {neverScanned ? 'No completed scans' : 'No findings reported'}
+                    </span>}
                   </div>
                 )}
               </CardContent>
             </Card>
           )}
         </motion.div>
+      </div>
+
+      {/* Recent activity and priority reports */}
+      <div className="grid gap-4 lg:grid-cols-2">
+        <Card>
+          <CardHeader>
+            <div className="flex items-center gap-2">
+              <Activity className="size-4 text-muted-foreground" />
+              <CardTitle>Recent Activity</CardTitle>
+            </div>
+          </CardHeader>
+          <CardContent>
+            {isLoading ? (
+              <div className="space-y-3">
+                {Array.from({ length: 5 }).map((_, i) => (
+                  <div key={i} className="flex gap-3">
+                    <Skeleton className="h-4 w-24" />
+                    <Skeleton className="h-4 flex-1" />
+                  </div>
+                ))}
+              </div>
+            ) : data?.recent_activity && data.recent_activity.length > 0 ? (
+              <div className="space-y-3">
+                {data.recent_activity.slice(0, 5).map((event) => {
+                  const href = activityTargetHref(event.action, event.target_id);
+                  const content = (
+                    <>
+                      <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                        {formatDate(event.created_at)}
+                      </span>
+                      <span className="min-w-0 flex-1 wrap-anywhere">
+                        <span className="font-medium">{event.action}</span>{' '}
+                        <span className="text-muted-foreground">{event.target_id}</span>
+                      </span>
+                    </>
+                  );
+                  return href ? (
+                    <Link
+                      key={event.id}
+                      to={href}
+                      className="flex items-start gap-3 text-sm rounded-md px-1 -mx-1 py-0.5 hover:bg-muted/40 transition-colors"
+                    >
+                      {content}
+                    </Link>
+                  ) : (
+                    <div key={event.id} className="flex items-start gap-3 text-sm">
+                      {content}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              // "No recent activity." rendered via EmptyState. No CTA —
+              // activity appears implicitly from user actions elsewhere.
+              <EmptyState
+                icon={Activity}
+                title="No recent activity"
+                description="Actions you and your teammates take will appear here."
+              />
+            )}
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <div className="flex items-center gap-2">
+              <ShieldAlert className="size-4 text-destructive" />
+              <CardTitle>High-Severity Findings</CardTitle>
+            </div>
+            <CardAction><Link className="text-sm text-primary hover:underline" to="/findings">View all →</Link></CardAction>
+          </CardHeader>
+          <CardContent>
+            {isLoading ? (
+              <div className="space-y-3">
+                {Array.from({ length: 3 }).map((_, i) => (
+                  <Skeleton key={i} className="h-6 w-full" />
+                ))}
+              </div>
+            ) : dashIsError ? (
+              <Button variant="outline" size="sm" onClick={() => void dashRefetch()}>Retry findings</Button>
+            ) : data?.high_severity?.length ? (
+              <HighSeverityList items={data.high_severity.slice(0, 5)} />
+            ) : (
+              <StatusBadge status={priorityStatus} label={scanFindingsStatusLabel(priorityStatus)} size="sm" />
+            )}
+          </CardContent>
+        </Card>
       </div>
 
       {/* Row 2: Composition row. Responsive grid: 1 col
@@ -484,7 +544,7 @@ export function DashboardPage() {
         <h2 id="composition-row-heading" className="sr-only">
           Status summary
         </h2>
-        <div className="grid gap-4 xl:gap-6 grid-cols-1 md:grid-cols-2 xl:grid-cols-3">
+        <div className={isSuperAdmin ? "grid gap-4 md:grid-cols-2 xl:grid-cols-3" : "grid gap-4 md:grid-cols-2"}>
           <StorageStatusCard
             isLoading={storageLoading}
             isError={storageIsError}
@@ -499,15 +559,6 @@ export function DashboardPage() {
             count={failuresData.count}
             latest={failuresData.latest}
             isSuperAdmin={isSuperAdmin}
-            onRetry={() => void dashRefetch()}
-          />
-          <ScanFindingsTrendCard
-            isLoading={isLoading}
-            isError={dashIsError}
-            error={dashError}
-            criticalCount={criticalCount}
-            highCount={findings?.high ?? 0}
-            neverScanned={neverScanned}
             onRetry={() => void dashRefetch()}
           />
           {isSuperAdmin && (
@@ -570,98 +621,7 @@ export function DashboardPage() {
         )}
       </motion.div>
 
-      {/* Row 4: Activity feed + high severity findings */}
-      <div className="grid gap-6 lg:grid-cols-2">
-        <Card>
-          <CardHeader>
-            <div className="flex items-center gap-2">
-              <Activity className="size-4 text-muted-foreground" />
-              <CardTitle>Recent Activity</CardTitle>
-            </div>
-          </CardHeader>
-          <CardContent>
-            {isLoading ? (
-              <div className="space-y-3">
-                {Array.from({ length: 5 }).map((_, i) => (
-                  <div key={i} className="flex gap-3">
-                    <Skeleton className="h-4 w-24" />
-                    <Skeleton className="h-4 flex-1" />
-                  </div>
-                ))}
-              </div>
-            ) : data?.recent_activity && data.recent_activity.length > 0 ? (
-              <div className="space-y-3">
-                {data.recent_activity.slice(0, 20).map((event) => {
-                  const href = activityTargetHref(event.action, event.target_id);
-                  const content = (
-                    <>
-                      <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-                        {formatDate(event.created_at)}
-                      </span>
-                      <span className="flex-1">
-                        <span className="font-medium">{event.action}</span>{' '}
-                        <span className="text-muted-foreground">{event.target_id}</span>
-                      </span>
-                    </>
-                  );
-                  return href ? (
-                    <Link
-                      key={event.id}
-                      to={href}
-                      className="flex items-start gap-3 text-sm rounded-md px-1 -mx-1 py-0.5 hover:bg-muted/40 transition-colors"
-                    >
-                      {content}
-                    </Link>
-                  ) : (
-                    <div key={event.id} className="flex items-start gap-3 text-sm">
-                      {content}
-                    </div>
-                  );
-                })}
-              </div>
-            ) : (
-              // "No recent activity." rendered via EmptyState. No CTA —
-              // activity appears implicitly from user actions elsewhere.
-              <EmptyState
-                icon={Activity}
-                title="No recent activity"
-                description="Actions you and your teammates take will appear here."
-              />
-            )}
-          </CardContent>
-        </Card>
 
-        <Card>
-          <CardHeader>
-            <div className="flex items-center gap-2">
-              <ShieldAlert className="size-4 text-destructive" />
-              <CardTitle>High-Severity Findings</CardTitle>
-            </div>
-          </CardHeader>
-          <CardContent>
-            {isLoading ? (
-              <div className="space-y-3">
-                {Array.from({ length: 3 }).map((_, i) => (
-                  <Skeleton key={i} className="h-6 w-full" />
-                ))}
-              </div>
-            ) : data?.high_severity && data.high_severity.length > 0 ? (
-              <HighSeverityList items={data.high_severity} />
-            ) : (
-              // The positive zero-CVE copy is a goal state (zero CVEs =
-              // win), NOT an absence-of-data surface, so we use an inline
-              // StatusBadge instead of an EmptyState — the previous
-              // exclamation-framed sentence is retired.
-              <div className="flex items-center gap-2">
-                <StatusBadge status="healthy" label="All clear" size="sm" />
-                <span className="text-sm text-muted-foreground">
-                  No critical or high severity findings.
-                </span>
-              </div>
-            )}
-          </CardContent>
-        </Card>
-      </div>
     </div>
   );
 }
@@ -692,6 +652,9 @@ function StorageStatusCard({
   data,
   onRetry,
 }: CompositionCardCommon & { data: { total_bytes: number; used_bytes: number; repos: StorageRepoRow[] } | undefined }) {
+  if (isError && !data) {
+    return <Card><CardHeader><CardTitle>Storage</CardTitle></CardHeader><CardContent><ErrorEnvelopeRenderer mode="inline" envelope={envelopeFromError(error, "Unable to load storage.")} onRetry={onRetry} /></CardContent></Card>;
+  }
   if (isLoading || !data) {
     return <SkeletonCard rows={2} />;
   }
@@ -816,72 +779,6 @@ function RecentFailuresCard({
   );
 }
 
-// -- Scan Findings Trend (user-visible) --------------------------------------
-
-function ScanFindingsTrendCard({
-  isLoading,
-  isError,
-  error,
-  criticalCount,
-  highCount,
-  neverScanned,
-  onRetry,
-}: CompositionCardCommon & {
-  criticalCount: number;
-  highCount: number;
-  neverScanned: boolean;
-}) {
-  if (isLoading) {
-    return <SkeletonCard rows={3} />;
-  }
-  const variant = scanFindingsVariant(criticalCount, neverScanned);
-
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Scan Findings Trend</CardTitle>
-        <CardAction>
-          <StatusBadge
-            status={variant}
-            label={scanFindingsStatusLabel(variant)}
-            size="sm"
-          />
-        </CardAction>
-      </CardHeader>
-      <CardContent>
-        {isError ? (
-          <ErrorEnvelopeRenderer
-            mode="inline"
-            envelope={envelopeFromError(error, "We couldn't load scan findings.")}
-            onRetry={onRetry}
-          />
-        ) : neverScanned ? (
-          <p className="text-sm text-muted-foreground">
-            Trigger a scan from any repo to populate trend data.
-          </p>
-        ) : (
-          <>
-            <p className="text-sm tabular-nums">
-              {criticalCount} critical, {highCount} high
-            </p>
-            <Button
-              variant="link"
-              size="sm"
-              className="px-0 mt-2"
-              nativeButton={false}
-              render={
-                <Link to="/search?kind=cve&severity=critical,high">
-                  View findings →
-                </Link>
-              }
-            />
-          </>
-        )}
-      </CardContent>
-    </Card>
-  );
-}
-
 // -- Background Jobs (admin-only) --------------------------------------------
 
 function BackgroundJobsCard({
@@ -899,6 +796,9 @@ function BackgroundJobsCard({
     last_failed_at: string | null;
   } | undefined;
 }) {
+  if (isError && !data) {
+    return <Card><CardHeader><CardTitle>Background Jobs</CardTitle></CardHeader><CardContent><ErrorEnvelopeRenderer mode="inline" envelope={envelopeFromError(error, "Unable to load jobs.")} onRetry={onRetry} /></CardContent></Card>;
+  }
   if (isLoading || !data) {
     return <SkeletonCard rows={3} />;
   }
@@ -1313,47 +1213,24 @@ function DBHealthCard({
 
 function HighSeverityList({ items }: { items: DashboardVulnRow[] }) {
   return (
-    <div className="space-y-2">
-      {items.map((v, i) => (
-        <Link
-          key={`${v.cve_id}-${v.project}-${v.repo}-${i}`}
-          to={`/projects/${v.project}/${vulnRepoType(v)}/${v.repo}`}
-          className="flex items-start gap-2 text-sm rounded-md px-1 -mx-1 py-0.5 hover:bg-muted/40 transition-colors"
-        >
-          <SeverityBadge severity={v.severity.toLowerCase()} className="mt-0.5 shrink-0" />
-          <div className="min-w-0 flex-1">
-            <span className="font-mono font-medium">{v.cve_id}</span>
-            {v.occurrences > 1 && (
-              // Collapse duplicate rows into a single entry with an
-              // occurrence badge. Single-instance rows stay visually quiet.
-              <span
-                className="ml-1.5 rounded bg-muted px-1 py-0 text-[10px] font-medium tabular-nums text-muted-foreground"
-                title={`${v.occurrences} scanned artifacts in this repo share this CVE`}
-              >
-                ×{v.occurrences}
-              </span>
-            )}
-            <span className="mx-1.5 text-muted-foreground">in</span>
-            <span className="text-muted-foreground">
-              {v.project}/{v.repo}
-            </span>
-            {v.package && (
-              <span className="ml-1.5 text-xs text-muted-foreground">
-                ({v.package})
-              </span>
-            )}
-          </div>
-        </Link>
+    <ul className="divide-y">
+      {items.map((v) => (
+        <li key={v.id}>
+          <Link to={findingURL(v)} className="flex items-start gap-3 rounded-md py-2 text-sm hover:bg-muted/40">
+            <SeverityBadge severity={v.severity} className="mt-0.5 shrink-0" />
+            <div className="min-w-0 flex-1">
+              <p className="truncate font-mono font-semibold">{v.cve_id}
+                {v.occurrences > 1 && <span className="ml-2 text-xs text-muted-foreground tabular-nums"
+                  title={`${v.occurrences} matching findings. Opens the highest severity report.`}>×{v.occurrences}</span>}
+              </p>
+              <p className="truncate text-muted-foreground">{v.project} / {v.repo} · {v.package} {v.package_version}</p>
+              <p className="truncate text-xs">{v.fixed_version?.trim() ? 'Fixed in ' + v.fixed_version : 'No fix listed'}</p>
+            </div>
+          </Link>
+        </li>
       ))}
-    </div>
+    </ul>
   );
-}
-
-// vulnRepoType picks the URL protocol segment for a vulnerability row. The
-// dashboard API returns the field as `repo_type`; fall back to `docker` only
-// if the backend hasn't populated it yet for legacy rows.
-function vulnRepoType(v: DashboardVulnRow): string {
-  return v.repo_type || 'docker';
 }
 
 function StorageBreakdown({

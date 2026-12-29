@@ -46,9 +46,13 @@ func isBasicAPIKey(login, password string) bool {
 	return len(parts) == 2 && parts[0] != "" && auth.APIKeyRegex.MatchString(parts[1])
 }
 
-func releaseAttemptPermit(ctx context.Context) {
+func releaseAttemptPermit(ctx context.Context, verified bool) {
 	if permit, ok := ctx.Value(attemptPermitContextKey{}).(*auth.AttemptPermit); ok {
-		permit.Release()
+		if verified {
+			permit.Succeed()
+		} else {
+			permit.Release()
+		}
 	}
 }
 

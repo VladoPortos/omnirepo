@@ -163,3 +163,18 @@ func TestRequireCanWith_ResolvesTarget(t *testing.T) {
 		t.Fatalf("status: %d, body=%q", w.Code, w.Body.String())
 	}
 }
+
+func TestBasicPasswordRepeatedSuccess(t *testing.T) {
+	e := newEnv(t)
+	limiter := auth.NewAttemptLimiter(auth.AttemptLimiterConfig{Burst: 1, RefillInterval: time.Hour})
+	h := middleware.PasswordAttemptThrottle(limiter)(middleware.BasicOrAPIKey(e.Deps)(okHandler()))
+	for range 3 {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.SetBasicAuth("alice", e.AlicePwPlain)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("valid password status %d", w.Code)
+		}
+	}
+}

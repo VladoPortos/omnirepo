@@ -2,6 +2,7 @@
  * App shell layout: sidebar + content + maintenance banner.
  */
 
+import { SidebarTrigger } from '@/components/ui/sidebar';
 import { Outlet } from 'react-router-dom';
 import { AppSidebar, AppSidebarProvider } from './Sidebar';
 import { Breadcrumbs } from './Breadcrumbs';
@@ -18,8 +19,9 @@ export function AppShell() {
       <main
         className={`flex-1 overflow-auto ${isMaintenanceMode ? 'mt-10' : ''}`}
       >
+        <SidebarTrigger aria-label="Open navigation" className="mt-2 ml-3 md:hidden" />
         <Breadcrumbs />
-        <div className="p-8">
+        <div className="min-w-0 p-4 md:p-8">
           <Outlet />
         </div>
       </main>

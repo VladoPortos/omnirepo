@@ -243,20 +243,22 @@ export function RawRepoPage({ repo }: RawRepoPageProps) {
           rescanningPath === row.path || row.scan_severity === 'scanning';
         return (
           <div className="inline-flex items-center gap-1">
-            <Button
-              variant="outline"
-              size="sm"
-              title="Queue a fresh Trivy scan for this file"
-              onClick={() => handleRescanRow(row.path)}
-              disabled={busy}
-            >
-              {busy ? (
-                <Loader2 className="mr-1.5 size-3.5 animate-spin" />
-              ) : (
-                <RefreshCw className="mr-1.5 size-3.5" />
-              )}
-              {busy ? 'Rescanning…' : 'Rescan'}
-            </Button>
+            {isMaintainer && (
+              <Button
+                variant="outline"
+                size="sm"
+                title="Queue a fresh Trivy scan for this file"
+                onClick={() => handleRescanRow(row.path)}
+                disabled={busy}
+              >
+                {busy ? (
+                  <Loader2 className="mr-1.5 size-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="mr-1.5 size-3.5" />
+                )}
+                {busy ? 'Rescanning…' : 'Rescan'}
+              </Button>
+            )}
             <Button
               variant="ghost"
               size="icon-xs"
@@ -360,7 +362,7 @@ export function RawRepoPage({ repo }: RawRepoPageProps) {
         </div>
 
         {/* Upload dropzone */}
-        <Dropzone onUpload={handleUpload} />
+        {canUpload && <Dropzone onUpload={handleUpload} />}
 
         {/* Filter */}
         <InlineSearch
@@ -408,7 +410,7 @@ export function RawRepoPage({ repo }: RawRepoPageProps) {
             emptyMessage={
               currentPath
                 ? 'This directory is empty.'
-                : 'No files found. Upload a file to get started.'
+                : 'No files match the filter.'
             }
             isRowExpanded={(row) => !row.is_dir && expandedPath === row.path}
             renderExpanded={(row) => (

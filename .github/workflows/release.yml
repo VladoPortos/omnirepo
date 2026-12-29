@@ -43,6 +43,16 @@ jobs:
           test "$(git rev-parse HEAD)" = "$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
           echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
 
+      - name: Skip publication on a rerun of an existing release
+        id: existing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Log in to GHCR
         uses: docker/login-action@v4
         with:
@@ -58,12 +68,11 @@ jobs:
           flavor: latest=false
           tags: |
             type=raw,value=${{ steps.version.outputs.version }}
-            type=raw,value=${{ steps.version.outputs.series }},enable=${{ steps.version.outputs.series_latest }}
-            type=raw,value=latest,enable=${{ steps.version.outputs.latest }}
 
       - uses: docker/setup-buildx-action@v4
 
-      - name: Build and push (linux/amd64)
+      - name: Build and push version tag (linux/amd64)
+        if: steps.existing.outputs.published != 'true'
         id: publish
         uses: docker/build-push-action@v7
         with:
@@ -77,52 +86,26 @@ jobs:
           provenance: false
           sbom: false
 
-      - name: Verify published image
+      - name: Boot the exact image before promoting aliases
+        if: steps.existing.outputs.published != 'true'
         env:
           IMAGE: ${{ steps.version.outputs.image }}
           IMAGE_DIGEST: ${{ steps.publish.outputs.digest }}
-        run: docker buildx imagetools inspect "$IMAGE@$IMAGE_DIGEST"
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          docker pull "$IMAGE@$IMAGE_DIGEST"
+          bash scripts/verify-release-image.sh "$IMAGE@$IMAGE_DIGEST" "$RELEASE_TAG"
 
-      - name: Create GitHub Release
+      - name: Promote, check signed-out pulls and publish Docker archive
+        if: steps.existing.outputs.published != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.ref_name }}
-          IMAGE_REPOSITORY: ${{ steps.version.outputs.image }}
+          IMAGE_DIGEST: ${{ steps.publish.outputs.digest }}
+          IMAGE: ${{ steps.version.outputs.image }}
           IMAGE_VERSION: ${{ steps.version.outputs.version }}
           IMAGE_SERIES: ${{ steps.version.outputs.series }}
           IS_PRERELEASE: ${{ steps.version.outputs.prerelease }}
           IS_LATEST: ${{ steps.version.outputs.latest }}
           IS_SERIES_LATEST: ${{ steps.version.outputs.series_latest }}
-        run: |
-          set -euo pipefail
-          cat > /tmp/notes.md <<NOTES
-          OmniRepo ${RELEASE_TAG} — a self-hosted, air-gap-friendly artifact server in a single container. Serves OCI/Docker, RPM/YUM, APT/Debian, PyPI, Helm, RAW, S3-compatible buckets, and Git on one port, with Trivy-powered vulnerability scanning, a project-scoped user model, web UI, and REST API.
-
-          ### Container image
-          \`\`\`
-          docker pull ${IMAGE_REPOSITORY}:${IMAGE_VERSION}
-          \`\`\`
-          Image platform: linux/amd64.
-
-          ### Run
-          \`\`\`
-          docker run -d --name omnirepo \\
-            -p 8080:8080 -p 8443:8443 \\
-            -v omnirepo-data:/var/lib/omnirepo \\
-            ${IMAGE_REPOSITORY}:${IMAGE_VERSION}
-          \`\`\`
-          HTTP on 8080, HTTPS (self-signed by default) on 8443; all mutable state lives under the mounted \`/var/lib/omnirepo\` volume.
-          NOTES
-          flags=(--latest=false)
-          if [ "$IS_PRERELEASE" = true ]; then
-            flags+=(--prerelease)
-          elif [ "$IS_LATEST" = true ]; then
-            flags=(--latest)
-            printf '\nAlso published as :latest.\n' >> /tmp/notes.md
-          fi
-          if [ "$IS_SERIES_LATEST" = true ]; then
-            printf '\nAlso published as :%s.\n' "$IMAGE_SERIES" >> /tmp/notes.md
-          fi
-          gh release create "$RELEASE_TAG" --verify-tag \
-            --title "OmniRepo $RELEASE_TAG" \
-            --notes-file /tmp/notes.md "${flags[@]}"
+        run: bash scripts/publish-release.sh

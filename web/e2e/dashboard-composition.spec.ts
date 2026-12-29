@@ -1,9 +1,9 @@
 /**
  * DashboardPage Composition row.
  *
- * Asserts the row of 6 cards (3 user-visible + 3 admin-only) renders at
+ * Asserts the row of 6 cards (2 user-visible + 4 admin-only) renders at
  * 1366×768 for a super-admin session, and that non-admin sessions see
- * ONLY the 3 user-visible cards (admin-gated cards are conditionally
+ * ONLY the 2 user-visible cards (admin-gated cards are conditionally
  * rendered based on useMe().is_super_admin).
  *
  * Also hard-gates against horizontal PAGE scroll at 1366×768 — the
@@ -26,8 +26,8 @@ import { adminLoginAPI, resetServerState } from './helpers/auth';
 
 test.use({ viewport: { width: 1366, height: 768 } });
 
-const USER_VISIBLE_TITLES = ['Storage', 'Recent Failures', 'Scan Findings Trend'];
-const ADMIN_ONLY_TITLES = ['Background Jobs', 'TLS Certificate', 'Trivy Database'];
+const USER_VISIBLE_TITLES = ['Storage', 'Recent Failures'];
+const ADMIN_ONLY_TITLES = ['Background Jobs', 'TLS Certificate', 'Trivy Database', 'SQLite Health'];
 
 const ADMIN_PW = 'AdminTest1!';
 const NON_ADMIN_LOGIN = `compuser-${Date.now()}`;
@@ -166,7 +166,7 @@ test.describe('DashboardPage Composition row', () => {
     ).toBeLessThanOrEqual(scroll.clientWidth);
   });
 
-  test('non-admin sees 3 user-visible cards, no admin-only cards', async ({
+  test('non-admin sees 2 user-visible cards, no admin-only cards', async ({
     page,
     request,
   }) => {
@@ -228,7 +228,7 @@ test.describe('DashboardPage Composition row', () => {
       ).toHaveCount(0);
     }
 
-    // No horizontal page scroll — with only 3 cards the grid is
+    // No horizontal page scroll — with only 2 cards the grid is
     // smaller, but the regression gate still applies.
     await page.waitForTimeout(500);
     const scroll = await page.evaluate(() => ({

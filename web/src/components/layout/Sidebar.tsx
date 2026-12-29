@@ -9,6 +9,7 @@ import React, { useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import {
   LayoutDashboard,
+  ShieldAlert,
   FolderKanban,
   Search,
   Shield,
@@ -41,6 +42,7 @@ import {
   SidebarMenuSubItem,
   SidebarProvider,
   SidebarRail,
+  useSidebar,
 } from '@/components/ui/sidebar';
 import {
   DropdownMenu,
@@ -63,6 +65,7 @@ const SIDEBAR_STORAGE_KEY = 'omnirepo-sidebar-open';
 const mainNavItems = [
   { label: 'Dashboard', icon: LayoutDashboard, path: '/' },
   { label: 'Projects', icon: FolderKanban, path: '/projects' },
+  { label: 'Findings', icon: ShieldAlert, path: '/findings' },
   { label: 'Search', icon: Search, path: '/search' },
 ];
 
@@ -100,6 +103,7 @@ export function AppSidebarProvider({ children }: { children: React.ReactNode }) 
 
 export function AppSidebar() {
   const location = useLocation();
+  const { setOpenMobile } = useSidebar();
   const { user, isSuperAdmin, logout } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const [adminOpen, setAdminOpen] = useState(() =>
@@ -122,7 +126,7 @@ export function AppSidebar() {
         <SidebarHeader>
           <SidebarMenu>
             <SidebarMenuItem>
-              <SidebarMenuButton size="lg" render={<Link to="/" />}>
+              <SidebarMenuButton size="lg" render={<Link to="/" onClick={() => setOpenMobile(false)} />}>
                 <div className="flex aspect-square size-8 items-center justify-center rounded-lg bg-primary text-primary-foreground">
                   <span className="text-sm font-semibold">O</span>
                 </div>
@@ -147,7 +151,7 @@ export function AppSidebar() {
                           ? location.pathname === '/'
                           : location.pathname.startsWith(item.path)
                       }
-                      render={<Link to={item.path} />}
+                      render={<Link to={item.path} onClick={() => setOpenMobile(false)} />}
                     >
                       <item.icon />
                       <span>{item.label}</span>

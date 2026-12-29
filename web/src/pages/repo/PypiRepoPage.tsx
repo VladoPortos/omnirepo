@@ -6,23 +6,23 @@
 
 import { useState, useMemo } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { FirstScan } from '@/components/common/FirstScan';
 import { toast } from 'sonner';
 import { ChevronDown, ChevronRight, Package, Terminal, ShieldAlert, RefreshCw, Loader2, Trash2 } from 'lucide-react';
 import { DataTable, type ColumnDef, type SortState } from '@/components/common/DataTable';
 import { ContentScanBadge } from '@/components/common/ContentScanBadge';
 import { Button } from '@/components/ui/button';
 import { InlineSearch } from '@/components/common/InlineSearch';
-import { Dropzone } from '@/components/common/Dropzone';
+import { PackagePublishGuide } from '@/components/common/PackagePublishGuide';
 import { EmptyState } from '@/components/common/EmptyState';
 import { SnippetList } from '@/components/common/SnippetList';
 import { SeverityStrip } from '@/components/common/ArtifactDetail';
+import { RepoContentList } from '@/components/common/RepoContentList';
 import { RepoPageLayout } from './RepoPageLayout';
 import { formatBytes, formatDate } from '@/lib/format';
-import { api, envelopeFromError, type ApiErrorEnvelope, ApiError } from '@/api/client';
+import { envelopeFromError, type ApiErrorEnvelope, ApiError } from '@/api/client';
 import {
-  useRepoContent,
-  useRepoScans,
+  useRepoContentLoadMore,
   useRescanArtifact,
   useDeletePypiFile,
 } from '@/api/queries';
@@ -85,18 +85,11 @@ export function PypiRepoPage({ repo }: PypiRepoPageProps) {
   const [deleteError, setDeleteError] = useState<ApiErrorEnvelope | null>(null);
   const deleteFileMut = useDeletePypiFile(projectName ?? '', repo.name);
 
-  // Role-aware upload/scan permission gates.
-  const myRole = useRoleFor(projectName ?? '');
-  const isMaintainer = myRole === 'maintainer';
-  const canUpload = isMaintainer;
-  const canScan = isMaintainer;
+  const isMaintainer = useRoleFor(projectName ?? '') === 'maintainer';
   const hostname = window.location.host;
 
-  const { data: contentRows } = useRepoContent(projectName ?? '', 'pypi', repo.name);
-  const { data: scansData } = useRepoScans(projectName ?? '', 'pypi', repo.name);
-  const scansCount = scansData?.length ?? 0;
-  const [rescanError, setRescanError] = useState<ApiErrorEnvelope | null>(null);
-  const qc = useQueryClient();
+  const content = useRepoContentLoadMore(projectName ?? '', 'pypi', repo.name);
+  const contentRows = content.items;
   const rescanRow = useRescanArtifact(projectName ?? '', 'pypi', repo.name);
   const [rescanningID, setRescanningID] = useState<number | null>(null);
   const handleRescanRow = async (id: number) => {
@@ -117,29 +110,9 @@ export function PypiRepoPage({ repo }: PypiRepoPageProps) {
       setRescanningID(null);
     }
   };
-  const rescanMutation = useMutation({
-    mutationFn: async () => {
-      if (!contentRows || contentRows.length === 0) {
-        throw new Error('no artifacts to scan');
-      }
-      const first = contentRows[0];
-      return api.post<void>(
-        `/projects/${encodeURIComponent(projectName ?? '')}/repos/pypi/${encodeURIComponent(repo.name)}/artifacts/${first.id}/rescan`,
-        {},
-      );
-    },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['repo-scans', projectName ?? '', 'pypi', repo.name] });
-      toast.success('Scan queued. Results will appear shortly.');
-      setRescanError(null);
-    },
-    onError: (err) => {
-      setRescanError(envelopeFromError(err, 'Failed to start scan.'));
-    },
-  });
   const files: PypiFile[] = useMemo(
     () =>
-      (contentRows ?? []).map((row) => {
+      contentRows.map((row) => {
         const e = (row.extra ?? {}) as Record<string, unknown>;
         return {
           id: row.id ?? 0,
@@ -245,7 +218,9 @@ export function PypiRepoPage({ repo }: PypiRepoPageProps) {
       name: 'Scan Status',
       render: (row) => <ContentScanBadge severity={row.scan_severity} />,
     },
-    {
+  ];
+  if (isMaintainer) {
+    columns.push({
       id: 'scan_action',
       name: '',
       className: 'w-28 text-right',
@@ -256,7 +231,7 @@ export function PypiRepoPage({ repo }: PypiRepoPageProps) {
           <Button
             variant="outline"
             size="sm"
-            title="Rescan latest file only (expand row for per-file rescan)"
+            title="Rescan the latest loaded file"
             onClick={() => handleRescanRow(latest.id)}
             disabled={busy || !latest.id}
           >
@@ -269,22 +244,14 @@ export function PypiRepoPage({ repo }: PypiRepoPageProps) {
           </Button>
         );
       },
-    },
-  ];
-
-  const handleUpload = async (file: File, onProgress: (pct: number) => void) => {
-    await api.upload(
-      `/projects/${encodeURIComponent(projectName ?? '')}/repos/pypi/${encodeURIComponent(repo.name)}/artifacts`,
-      file,
-      onProgress,
-    );
-  };
+    });
+  }
 
   return (
     <RepoPageLayout repo={repo}>
       <div className="space-y-4">
         {/* Mirror Sync Now affordance. */}
-        {repo.is_mirror && (
+        {isMaintainer && repo.is_mirror && (
           <SyncNowButton
             projectName={projectName ?? ''}
             repoType="pypi"
@@ -294,9 +261,8 @@ export function PypiRepoPage({ repo }: PypiRepoPageProps) {
           />
         )}
 
-        {/* Upload dropzone — hidden on mirror repos. */}
-        {!repo.is_mirror && (
-          <Dropzone onUpload={handleUpload} accept=".whl,.tar.gz,.zip" />
+        {isMaintainer && !repo.is_mirror && !content.isLoading && (
+          <PackagePublishGuide projectName={projectName ?? ''} repoName={repo.name} type="pypi" defaultOpen={contentRows.length === 0} />
         )}
 
         {/* Filter */}
@@ -307,152 +273,137 @@ export function PypiRepoPage({ repo }: PypiRepoPageProps) {
           className="max-w-sm"
         />
 
-        {/* Repo has artifacts but no scan results yet */}
-        {files.length > 0 && scansCount === 0 && (
-          <>
-            <EmptyState
-              icon={ShieldAlert}
-              title="No scan results yet"
-              description="Run a scan to see vulnerability findings for this repository."
-              primaryCTA={{
-                label: 'Run first scan',
-                onClick: () => rescanMutation.mutate(),
-                disabled: !canScan || rescanMutation.isPending,
-                disabledHint: 'Maintainer role required',
-              }}
-            />
-            {rescanError && (
-              <ErrorEnvelopeRenderer envelope={rescanError} mode="inline" />
-            )}
-          </>
-        )}
+        {contentRows.length > 0 && <FirstScan projectName={projectName ?? ''} repo={repo} />}
 
-        {/* Grouped table — empty state when no artifacts yet */}
-        {files.length === 0 ? (
-          canUpload ? (
-            <EmptyState
-              icon={Terminal}
-              title="No artifacts yet"
-              description="Upload your first artifact using the snippet below."
-            >
-              <SnippetList
-                repoType="pypi"
-                projectName={projectName ?? ''}
-                repoName={repo.name}
-                hostname={hostname}
-                className="w-full max-w-2xl"
+        <RepoContentList content={content} unit="files">
+          {files.length === 0 ? (
+            isMaintainer ? (
+              <EmptyState
+                icon={Terminal}
+                title="No artifacts yet"
+                description={repo.is_mirror ? 'Select Sync now to import files from upstream.' : 'Use the publish instructions above to add your first artifact.'}
+              >
+                <SnippetList
+                  repoType="pypi"
+                  projectName={projectName ?? ''}
+                  repoName={repo.name}
+                  hostname={hostname}
+                  hidePush
+                  className="w-full max-w-2xl"
+                />
+              </EmptyState>
+            ) : (
+              <EmptyState
+                icon={Terminal}
+                title="No artifacts yet"
+                description={repo.is_mirror ? 'Ask a maintainer to sync this mirror.' : 'Ask a maintainer to upload an artifact.'}
               />
-            </EmptyState>
+            )
           ) : (
-            <EmptyState
-              icon={Terminal}
-              title="No artifacts yet"
-              description="Ask a maintainer to upload an artifact."
-            />
-          )
-        ) : (
-          <DataTable
-            columns={columns}
-            data={filtered}
-            sort={sort}
-            onSort={(col, dir) => setSort({ column: col, direction: dir })}
-            stickyFirstColumn
-            // Inline accordion — file list renders directly under the
-            // clicked project row instead of floating at the bottom.
-            isRowExpanded={(row) => expandedProject === row.normalized_name}
-            renderExpanded={(row) => (
-              <div className="space-y-3">
-                <div>
-                  <h4 className="font-semibold leading-tight">
-                    {row.display_name}
-                  </h4>
-                  <p className="text-xs text-muted-foreground">
-                    {row.file_count} file{row.file_count === 1 ? '' : 's'} ·
-                    latest {row.latest_version} ·
-                    requires-python {row.requires_python || '—'}
-                  </p>
-                </div>
-                <div className="space-y-1">
-                  {row.files.map((f) => (
-                    <div
-                      key={f.id}
-                      className="flex items-center justify-between rounded-md border bg-background px-3 py-1.5 text-xs"
-                    >
-                      <a
-                        className="font-mono text-primary hover:underline"
-                        // Backend only serves wheels/sdists at
-                        // `/<project>/pypi/<repo>/packages/<filename>`.
-                        // The simple/ tree holds the PEP 503 index pages,
-                        // not artefacts; linking inside it 404s the SPA.
-                        // Session cookie auths the request same-origin.
-                        href={`/${encodeURIComponent(projectName ?? '')}/pypi/${encodeURIComponent(repo.name)}/packages/${encodeURIComponent(f.filename)}`}
-                        download={f.filename}
+            <DataTable
+              columns={columns}
+              data={filtered}
+              emptyMessage="No loaded files match the filter."
+              sort={sort}
+              onSort={(col, dir) => setSort({ column: col, direction: dir })}
+              stickyFirstColumn
+              // Inline accordion — file list renders directly under the
+              // clicked project row instead of floating at the bottom.
+              isRowExpanded={(row) => expandedProject === row.normalized_name}
+              renderExpanded={(row) => (
+                <div className="space-y-3">
+                  <div>
+                    <h4 className="font-semibold leading-tight">
+                      {row.display_name}
+                    </h4>
+                    <p className="text-xs text-muted-foreground">
+                      {row.file_count} file{row.file_count === 1 ? '' : 's'} ·
+                      latest loaded {row.latest_version} ·
+                      requires-python {row.requires_python || '—'}
+                    </p>
+                  </div>
+                  <div className="space-y-1">
+                    {row.files.map((f) => (
+                      <div
+                        key={f.id}
+                        className="flex items-center justify-between rounded-md border bg-background px-3 py-1.5 text-xs"
                       >
-                        {f.filename}
-                      </a>
-                      <div className="flex items-center gap-3">
-                        <span>{f.version}</span>
-                        <span className="text-muted-foreground">
-                          {formatBytes(f.size)}
-                        </span>
-                        <span className="text-muted-foreground">
-                          {formatDate(f.uploaded_at)}
-                        </span>
-                        {f.latest_scan_id && f.scan_status === 'done' && (
-                          <Link
-                            to={`/projects/${encodeURIComponent(projectName ?? '')}/${encodeURIComponent(repo.type)}/${encodeURIComponent(repo.name)}/scans/${f.latest_scan_id}`}
-                            className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
-                          >
-                            <ShieldAlert className="size-3" />
-                            Scan report
-                          </Link>
-                        )}
-                        {canUpload && (
-                          <button
-                            type="button"
-                            className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                            title="Delete file"
-                            onClick={() => {
-                              setDeleteError(null);
-                              setFilePendingDelete(f);
-                            }}
-                            disabled={
-                              deleteFileMut.isPending &&
-                              filePendingDelete?.id === f.id
-                            }
-                          >
-                            <Trash2 className="size-3" />
-                          </button>
-                        )}
+                        <a
+                          className="font-mono text-primary hover:underline"
+                          // Backend only serves wheels/sdists at
+                          // `/<project>/pypi/<repo>/packages/<filename>`.
+                          // The simple/ tree holds the PEP 503 index pages,
+                          // not artefacts; linking inside it 404s the SPA.
+                          // Session cookie auths the request same-origin.
+                          href={`/${encodeURIComponent(projectName ?? '')}/pypi/${encodeURIComponent(repo.name)}/packages/${encodeURIComponent(f.filename)}`}
+                          download={f.filename}
+                        >
+                          {f.filename}
+                        </a>
+                        <div className="flex items-center gap-3">
+                          <span>{f.version}</span>
+                          <span className="text-muted-foreground">
+                            {formatBytes(f.size)}
+                          </span>
+                          <span className="text-muted-foreground">
+                            {formatDate(f.uploaded_at)}
+                          </span>
+                          {f.latest_scan_id && f.scan_status === 'done' && (
+                            <Link
+                              to={`/projects/${encodeURIComponent(projectName ?? '')}/${encodeURIComponent(repo.type)}/${encodeURIComponent(repo.name)}/scans/${f.latest_scan_id}`}
+                              className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
+                            >
+                              <ShieldAlert className="size-3" />
+                              Scan report
+                            </Link>
+                          )}
+                          {isMaintainer && (
+                            <button
+                              type="button"
+                              className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                              title="Delete file"
+                              onClick={() => {
+                                setDeleteError(null);
+                                setFilePendingDelete(f);
+                              }}
+                              disabled={
+                                deleteFileMut.isPending &&
+                                filePendingDelete?.id === f.id
+                              }
+                            >
+                              <Trash2 className="size-3" />
+                            </button>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    ))}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <SeverityStrip
+                      status={row.scan_status}
+                      counts={row.severity_counts}
+                    />
+                    {row.latest_scan_id && row.scan_status === 'done' && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        nativeButton={false}
+                        render={
+                          <Link
+                            to={`/projects/${encodeURIComponent(projectName ?? '')}/${encodeURIComponent(repo.type)}/${encodeURIComponent(repo.name)}/scans/${row.latest_scan_id}`}
+                          />
+                        }
+                      >
+                        <ShieldAlert className="mr-1.5 size-3.5" />
+                        View full scan report
+                      </Button>
+                    )}
+                  </div>
                 </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <SeverityStrip
-                    status={row.scan_status}
-                    counts={row.severity_counts}
-                  />
-                  {row.latest_scan_id && row.scan_status === 'done' && (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      nativeButton={false}
-                      render={
-                        <Link
-                          to={`/projects/${encodeURIComponent(projectName ?? '')}/${encodeURIComponent(repo.type)}/${encodeURIComponent(repo.name)}/scans/${row.latest_scan_id}`}
-                        />
-                      }
-                    >
-                      <ShieldAlert className="mr-1.5 size-3.5" />
-                      View full scan report
-                    </Button>
-                  )}
-                </div>
-              </div>
-            )}
-          />
-        )}
+              )}
+            />
+          )}
+        </RepoContentList>
       </div>
 
       {/* Delete-file confirm (wired to

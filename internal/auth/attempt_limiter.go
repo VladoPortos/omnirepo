@@ -46,14 +46,22 @@ type AttemptLimiter struct {
 // middleware safety defers and authentication code may both release it.
 type AttemptPermit struct {
 	once    sync.Once
-	release func()
+	release func(bool)
 }
 
 func (p *AttemptPermit) Release() {
 	if p == nil {
 		return
 	}
-	p.once.Do(p.release)
+	p.once.Do(func() { p.release(false) })
+}
+
+// Succeed releases a verified request's slot and returns only its own
+// reservation. It cannot reset prior failures from the same socket peer.
+func (p *AttemptPermit) Succeed() {
+	if p != nil {
+		p.once.Do(func() { p.release(true) })
+	}
 }
 
 func NewAttemptLimiter(cfg AttemptLimiterConfig) *AttemptLimiter {
@@ -86,7 +94,7 @@ func NewAttemptLimiter(cfg AttemptLimiterConfig) *AttemptLimiter {
 // returned retry duration is positive when the attempt is rejected.
 func (l *AttemptLimiter) Acquire(peer string) (*AttemptPermit, time.Duration, bool) {
 	if l == nil {
-		return &AttemptPermit{release: func() {}}, 0, true
+		return &AttemptPermit{release: func(bool) {}}, 0, true
 	}
 	now := l.clock().UTC()
 	key := normalizeAttemptPeer(peer)
@@ -118,13 +126,20 @@ func (l *AttemptLimiter) Acquire(peer string) (*AttemptPermit, time.Duration, bo
 		l.mu.Unlock()
 		return nil, retry, false
 	}
-	entry.tokens--
-	l.mu.Unlock()
-
 	select {
 	case l.slots <- struct{}{}:
-		return &AttemptPermit{release: func() { <-l.slots }}, 0, true
+		entry.tokens--
+		l.mu.Unlock()
+		return &AttemptPermit{release: func(success bool) {
+			if success {
+				l.mu.Lock()
+				entry.tokens = min(float64(l.burst), entry.tokens+1)
+				l.mu.Unlock()
+			}
+			<-l.slots
+		}}, 0, true
 	default:
+		l.mu.Unlock()
 		return nil, time.Second, false
 	}
 }

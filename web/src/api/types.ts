@@ -680,6 +680,7 @@ export interface TrashListResponse {
 // -- Dashboard --
 
 export interface DashboardScanFindings {
+  scanned: number;
   critical: number;
   high: number;
   medium?: number;
@@ -695,16 +696,18 @@ export interface DashboardActivityItem {
 }
 
 export interface DashboardVulnRow {
+  id: number;
+  scan_id: number;
+  artifact_id: string;
+  package_version: string;
+  fixed_version: string;
   cve_id: string;
   severity: string;
   package: string;
   project: string;
   repo: string;
   repo_type: string;
-  // Count of scanned artifacts in this repo that share this CVE+package+
-  // severity. The dashboard widget surfaces it as a "× N" badge so a CVE
-  // hitting every mirrored version of a popular package doesn't dominate
-  // the list.
+  // Raw matching rows in this dashboard group.
   occurrences: number;
 }
 

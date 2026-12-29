@@ -403,14 +403,12 @@ func (d Deps) resolveProjectTargetFromURL(r *http.Request) auth.Target {
 // -----------------------------------------------------------------------------
 
 func (d Deps) handleLogin(w http.ResponseWriter, r *http.Request) {
-	if d.AuthLimiter != nil {
-		permit, retry, ok := d.AuthLimiter.Acquire(r.RemoteAddr)
-		if !ok {
-			authmw.WriteAuthRateLimited(w, r, retry)
-			return
-		}
-		defer permit.Release()
+	permit, retry, allowed := d.AuthLimiter.Acquire(r.RemoteAddr)
+	if !allowed {
+		authmw.WriteAuthRateLimited(w, r, retry)
+		return
 	}
+	defer permit.Release()
 	// Close the user-enumeration timing oracle by ensuring every
 	// negative path burns the same argon2id CPU+memory cost as a real
 	// password verification. Any early return on a failure path MUST have
@@ -442,6 +440,7 @@ func (d Deps) handleLogin(w http.ResponseWriter, r *http.Request) {
 		d.recordAudit(r, audit.Event{Kind: audit.EvtAuthLoginFailure, ActorUserID: &uid, TargetKind: "user", TargetID: u.Login, Outcome: "wrong_password"})
 		return
 	}
+	permit.Succeed()
 	tok, err := auth.GenerateSession()
 	if err != nil {
 		writeJSONError(w, r, http.StatusInternalServerError, ErrInternal, "")

@@ -3,6 +3,7 @@
  * Supports sorting, loading skeletons, and cursor-based pagination.
  */
 
+import { sortRows } from '@/lib/sort-rows';
 import { type ReactNode } from 'react';
 import { ArrowUpDown, ArrowUp, ArrowDown } from 'lucide-react';
 import {
@@ -21,6 +22,7 @@ export interface ColumnDef<T> {
   name: string;
   accessor?: (row: T) => unknown;
   sortable?: boolean;
+  sortValue?: (row: T) => string | number;
   render?: (row: T) => ReactNode;
   className?: string;
 }
@@ -117,6 +119,11 @@ export function DataTable<T>({
         : stickyCellClass
       : colClass;
 
+  const sortedColumn = columns.find((col) => col.sortable && col.id === sort?.column);
+  const rows = sortedColumn && sort?.direction
+    ? sortRows(data, sortedColumn, sort.direction)
+    : data;
+
   const tableContent = (
     <Table className={stickyFirstColumn ? 'min-w-full' : undefined}>
       <TableHeader>
@@ -124,6 +131,7 @@ export function DataTable<T>({
           {columns.map((col, ci) => (
             <TableHead
               key={col.id}
+              aria-sort={col === sortedColumn && sort?.direction ? (sort.direction === 'asc' ? 'ascending' : 'descending') : undefined}
               className={ci === 0 ? firstColClassName(col.className) : col.className}
             >
               {col.sortable && onSort ? (
@@ -166,7 +174,7 @@ export function DataTable<T>({
                   </TableCell>
                 </TableRow>
               )
-            : data.flatMap((row, i) => {
+            : rows.flatMap((row, i) => {
                 const expanded =
                   !!(renderExpanded && isRowExpanded?.(row));
                 const rows = [

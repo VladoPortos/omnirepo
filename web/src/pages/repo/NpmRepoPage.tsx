@@ -37,10 +37,11 @@ import {
   DialogDescription,
   DialogFooter,
 } from '@/components/ui/dialog';
+import { RepoContentList } from '@/components/common/RepoContentList';
 import { RepoPageLayout } from './RepoPageLayout';
 import { formatBytes, formatDate } from '@/lib/format';
 import { envelopeFromError, type ApiErrorEnvelope } from '@/api/client';
-import { useRepoContent, useDeleteNpmPackageVersion } from '@/api/queries';
+import { useRepoContentLoadMore, useDeleteNpmPackageVersion } from '@/api/queries';
 import { useRoleFor } from '@/hooks/useAuth';
 import type { Repo } from '@/api/types';
 
@@ -87,11 +88,12 @@ export function NpmRepoPage({ repo }: NpmRepoPageProps) {
   const canDelete = isMaintainer;
   const hostname = window.location.host;
 
-  const { data: contentRows } = useRepoContent(projectName ?? '', 'npm', repo.name);
+  const content = useRepoContentLoadMore(projectName ?? '', 'npm', repo.name);
+  const contentRows = content.items;
 
   const rows: NpmPackageVersion[] = useMemo(
     () =>
-      (contentRows ?? []).map((row) => {
+      contentRows.map((row) => {
         const e = (row.extra ?? {}) as Record<string, unknown>;
         return {
           pkg: row.name,
@@ -204,30 +206,35 @@ export function NpmRepoPage({ repo }: NpmRepoPageProps) {
           className="max-w-sm"
         />
 
-        {/* Package-version table — empty state when nothing published yet */}
-        {rows.length === 0 ? (
-          <EmptyState
-            icon={Terminal}
-            title="No packages yet"
-            description="Publish your first package version using the snippets below."
-          >
-            <SnippetList
-              repoType="npm"
-              projectName={projectName ?? ''}
-              repoName={repo.name}
-              hostname={hostname}
-              className="w-full max-w-2xl"
+        <RepoContentList content={content} unit="package versions">
+          {rows.length === 0 ? (
+            <EmptyState
+              icon={Terminal}
+              title="No packages yet"
+              description={isMaintainer
+                ? 'Publish your first package version using the snippets below.'
+                : 'Ask a maintainer to publish a package.'}
+            >
+              {isMaintainer && (
+                <SnippetList
+                  repoType="npm"
+                  projectName={projectName ?? ''}
+                  repoName={repo.name}
+                  hostname={hostname}
+                  className="w-full max-w-2xl"
+                />
+              )}
+            </EmptyState>
+          ) : (
+            <DataTable
+              columns={columns}
+              data={filtered}
+              sort={sort}
+              onSort={(col, dir) => setSort({ column: col, direction: dir })}
+              emptyMessage="No loaded package versions match the filter."
             />
-          </EmptyState>
-        ) : (
-          <DataTable
-            columns={columns}
-            data={filtered}
-            sort={sort}
-            onSort={(col, dir) => setSort({ column: col, direction: dir })}
-            emptyMessage="No package versions match the filter."
-          />
-        )}
+          )}
+        </RepoContentList>
       </div>
 
       {/* Delete-version confirm (wired to

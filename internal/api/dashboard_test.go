@@ -61,6 +61,7 @@ func TestDashboard_HighSeverityDedupes(t *testing.T) {
 	ctx := context.Background()
 	pid, _ := s.deps.Projects.Create(ctx, "vulnproj", "")
 	repoID, _ := s.deps.Repos.Create(ctx, pid, "pypi", "wheels", "", nil, nil, nil)
+	seedFindingFile(t, s.db.Writer, repoID, "requests-1.0.whl")
 
 	// One scan, 5 vulnerability rows sharing the same CVE+package+severity —
 	// previously the dashboard would return all 5 as separate rows.
@@ -111,6 +112,7 @@ func TestDashboard_HighSeverityCollapsesAcrossSeverities(t *testing.T) {
 	ctx := context.Background()
 	pid, _ := s.deps.Projects.Create(ctx, "sevproj", "")
 	repoID, _ := s.deps.Repos.Create(ctx, pid, "pypi", "wheels", "", nil, nil, nil)
+	seedFindingFile(t, s.db.Writer, repoID, "requests-1.0.whl")
 
 	res, err := s.db.Writer.ExecContext(ctx,
 		`INSERT INTO scans(repo_id, artifact_kind, artifact_id, status, started_at, finished_at)

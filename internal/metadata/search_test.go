@@ -543,3 +543,26 @@ func TestSearchAll_RepoArm_FiltersDeletedProject(t *testing.T) {
 		}
 	}
 }
+
+func TestSearchAllScopedRoutes(t *testing.T) {
+	db := sqlitetest.New(t)
+	seedSearchData(t, db)
+	for _, tc := range []struct {
+		kind, q, location, severity string
+	}{
+		{"repo", "nginx", "acme/docker/nginx-proxy", ""},
+		{"artifact", "nginx", "acme/docker/nginx-proxy", ""},
+		{"cve", "openssl", "openssl", "critical,high"},
+	} {
+		params := metadata.SearchParams{Kind: tc.kind, Query: tc.q, Project: "acme", Severity: tc.severity, VisibleProjectIDs: []int64{1}}
+		rows, err := db.SearchAll(context.Background(), params)
+		if err != nil || len(rows) != 1 || rows[0].ProjectName != "acme" || rows[0].Location != tc.location {
+			t.Fatalf("%s: wrong scoped result %+v, %v", tc.kind, rows, err)
+		}
+		params.VisibleProjectIDs = []int64{2}
+		rows, err = db.SearchAll(context.Background(), params)
+		if err != nil || len(rows) != 0 {
+			t.Fatalf("%s: hidden-project result %+v, %v", tc.kind, rows, err)
+		}
+	}
+}

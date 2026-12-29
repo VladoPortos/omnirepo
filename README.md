@@ -1,10 +1,10 @@
 # OmniRepo
 
-[![CI](https://github.com/VladoPortos/omnirepo/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/VladoPortos/omnirepo/actions/workflows/ci.yml)
-[![CodeQL](https://github.com/VladoPortos/omnirepo/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/VladoPortos/omnirepo/actions/workflows/codeql.yml)
-[![Trivy](https://github.com/VladoPortos/omnirepo/actions/workflows/trivy.yml/badge.svg?branch=main)](https://github.com/VladoPortos/omnirepo/actions/workflows/trivy.yml)
-[![govulncheck](https://github.com/VladoPortos/omnirepo/actions/workflows/govulncheck.yml/badge.svg?branch=main)](https://github.com/VladoPortos/omnirepo/actions/workflows/govulncheck.yml)
-[![Scorecard](https://github.com/VladoPortos/omnirepo/actions/workflows/scorecard.yml/badge.svg?branch=main)](https://github.com/VladoPortos/omnirepo/actions/workflows/scorecard.yml)
+[![CI](https://github.com/VladoPortos/omnirepo/actions/workflows/ci.yml/badge.svg?branch=release)](https://github.com/VladoPortos/omnirepo/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/VladoPortos/omnirepo/actions/workflows/codeql.yml/badge.svg?branch=release)](https://github.com/VladoPortos/omnirepo/actions/workflows/codeql.yml)
+[![Trivy](https://github.com/VladoPortos/omnirepo/actions/workflows/trivy.yml/badge.svg?branch=release)](https://github.com/VladoPortos/omnirepo/actions/workflows/trivy.yml)
+[![govulncheck](https://github.com/VladoPortos/omnirepo/actions/workflows/govulncheck.yml/badge.svg?branch=release)](https://github.com/VladoPortos/omnirepo/actions/workflows/govulncheck.yml)
+[![Scorecard](https://github.com/VladoPortos/omnirepo/actions/workflows/scorecard.yml/badge.svg?branch=release)](https://github.com/VladoPortos/omnirepo/actions/workflows/scorecard.yml)
 [![Dependabot](https://img.shields.io/badge/dependabot-enabled-025E8C?logo=dependabot)](https://github.com/VladoPortos/omnirepo/security/dependabot)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
@@ -74,7 +74,7 @@ Everything multiplexes on one HTTP/HTTPS port via a single `chi` router. Each pr
 
 ### Tech stack
 
-- **Go 1.25** — single static binary, pure-Go SQLite (`modernc.org/sqlite`), cross-compiled for `linux/amd64` + `linux/arm64`.
+- **Go 1.26** — single static binary, pure-Go SQLite (`modernc.org/sqlite`), cross-compiled for `linux/amd64` + `linux/arm64`.
 - **SQLite with FTS5** — one WAL-mode database for every metadata need (including full-text search across repos, artifacts, CVEs, and packages).
 - **React 19 + Vite 8 + Tailwind 4 + shadcn/ui** — frontend built into `web/dist/` and embedded into the Go binary.
 - **Apache-2.0-compatible dependencies only** — MinIO (AGPL) explicitly excluded; gofakes3 (MIT) used for S3 instead.
@@ -87,28 +87,25 @@ See the **[Dependencies, versions, and licenses](#dependencies-versions-and-lice
 
 ### Docker (recommended)
 
-Pre-built images are published to this repository's GitHub Container Registry:
+Download the [Linux amd64 Docker image](https://github.com/VladoPortos/omnirepo/releases/tag/v1.2.0) without a registry account. For an offline install, transfer the archive and checksum to the destination host before checking and loading the image.
 
 ```bash
-docker run -d \
-  --name omnirepo \
+base=https://github.com/VladoPortos/omnirepo/releases/download/v1.2.0
+curl -fLO "$base/omnirepo-linux-amd64.tar.gz"
+curl -fLO "$base/omnirepo-linux-amd64.tar.gz.sha256"
+sha256sum -c omnirepo-linux-amd64.tar.gz.sha256 &&
+  docker load -i omnirepo-linux-amd64.tar.gz
+docker run -d --name omnirepo \
   -p 8080:8080 -p 8443:8443 \
-  -v /srv/omnirepo:/var/lib/omnirepo \
-  ghcr.io/vladoportos/omnirepo:latest
+  -v omnirepo-data:/var/lib/omnirepo \
+  omnirepo:1.2.0
 ```
 
-Available tags: `latest`, the pinned patch release (e.g. `1.0.0`), and the `1.0`
-minor series (`linux/amd64`). Pin to a release tag for reproducible deploys:
+Open [the setup page](https://localhost:8443/setup) on the Docker host. The initial certificate is self-signed. Create the first administrator, or use the account provisioned by your bootstrap file.
 
-```bash
-docker pull ghcr.io/vladoportos/omnirepo:1.0.0
-```
-
-To build the image yourself instead, the `make docker` target tags it from
-`git describe --tags` — `omnirepo:v1.0.0`, `omnirepo:v1.0.0-<N>-g<sha>` between
-tags, or `omnirepo:dev` when no tags are reachable.
-
-Browse to `https://<host>:8443/` (accepting the self-signed cert) or `http://<host>:8080/` in dev.
+- **Storage** — Keep the named volume when upgrading. If you prefer a bind mount, the container runs as UID 1000. Prepare a new directory with `sudo install -d -o 1000 -g 1000 -m 0750 /srv/omnirepo` before mounting it at `/var/lib/omnirepo`.
+- **Registry** — With package access, use `docker pull ghcr.io/vladoportos/omnirepo:1.2.0` and substitute that full image name in the run command. The `1.2` and `latest` aliases track stable releases. If GHCR denies access, use the public archive above.
+- **Local builds** — `make docker` creates `omnirepo:dev` and embeds the Git version in the binary.
 
 On first boot, OmniRepo:
 
@@ -120,10 +117,9 @@ On first boot, OmniRepo:
 
 ### Building from source
 
-Requires Go 1.25 and Node 22+.
+Requires Go 1.26.7 and Node 22+.
 
 ```bash
-make vendor       # go mod vendor — one-time
 make build-all    # builds frontend + go binary into bin/omnirepo
 ./bin/omnirepo serve --config /etc/omnirepo.yaml
 ```
@@ -225,8 +221,7 @@ upstream credentials can be encrypted with the runtime key.
 
 ```bash
 docker login https://<host>:8443
-# username: admin
-# password: (from bootstrap)
+# Sign in with the account created during setup or bootstrap.
 
 docker tag nginx:latest <host>:8443/platform/docker/images/nginx:latest
 docker push <host>:8443/platform/docker/images/nginx:latest
@@ -701,7 +696,7 @@ everything ships in the binary.
 
 | Dependency | Pinned version | License | Purpose |
 |---|---|---|---|
-| Go toolchain | **1.25.x** | BSD-3 | `go-git/v6` requires Go 1.25; project baseline. Release build uses `-trimpath -ldflags="-s -w"`. |
+| Go toolchain | **1.26.7** | BSD-3 | Release build uses `-trimpath -ldflags="-s -w"`. |
 | `github.com/go-chi/chi/v5` | v5.2.5 | MIT | HTTP router. Every protocol handler mounts as an `http.Handler` — no adapter glue. |
 | `modernc.org/sqlite` | v1.48.2 (SQLite 3.51.x) | BSD-3 | Pure-Go SQLite with FTS5. Builds `FROM scratch`; no CGo, no `musl-dev`. |
 | `github.com/google/go-containerregistry` (`pkg/registry`) | v0.21.5 | Apache-2.0 | OCI/Docker registry `http.Handler` with pluggable CAS. |
@@ -718,7 +713,7 @@ everything ships in the binary.
 | `github.com/google/uuid` | v1.6.x | BSD-3 | Scan IDs, SBOM IDs, API-key IDs. |
 | `github.com/opencontainers/go-digest` | v1.0.0 | Apache-2.0 | Canonical `sha256:<hex>` digest parsing. |
 | PyPI PEP 503 Simple | stdlib `html/template` | — | Two HTML pages, no library needed. |
-| **Trivy** (external binary) | v0.69.3 | Apache-2.0 | Subprocess in final image. Invoked with `--skip-db-update --offline-scan`. Wrapped behind a `Runner` interface. |
+| **Trivy** (external binary) | v0.72.0 | Apache-2.0 | Subprocess in final image. Invoked with `--skip-db-update --offline-scan`. Wrapped behind a `Runner` interface. |
 | `git` binary (fallback) | Alpine repo | GPLv2 *(not linked; invoked as subprocess only)* | Safety net behind `sosedoff/gitkit` if go-git v6 HTTP backend regresses. Default path is pure-Go. |
 
 ### Frontend (bundled; zero CDN at runtime)
@@ -803,7 +798,7 @@ Exact pins in `web/package.json` (the source of truth).
 
 ### Compatibility notes
 
-- **Go 1.25 + modernc.org/sqlite v1.48 + FTS5** — FTS5 is compiled in by
+- **Go 1.26 + modernc.org/sqlite v1.48 + FTS5** — FTS5 is compiled in by
   default (v1.47+); startup verifies with `sqlite3_compileoption_used`.
 - **go-git/v6 + ProtonMail/go-crypto v1.4.1** — pinned to exactly v1.4.1
   to avoid `go mod tidy` drift (shared transitive dep).
@@ -815,7 +810,7 @@ Exact pins in `web/package.json` (the source of truth).
   `@tailwindcss/vite`; do not mix with Tailwind 3 docs found online.
 - **React 19.1 + React Router 7 + TanStack Query 5** — all support
   React 19 natively.
-- **Trivy v0.69 + baked DB** — the binary refuses a DB built by a
+- **Trivy v0.72 + baked DB** — the binary refuses a DB built by a
   significantly newer Trivy; both are pinned in the same Docker build stage.
 
 ---
@@ -828,6 +823,9 @@ REST API or on-disk layout bump the major version.
 Public releases (GitHub Releases, `v<major>.<minor>.<patch>` tags; each tag
 builds and pushes `ghcr.io/vladoportos/omnirepo`):
 
+- **v1.2.0** (2026-12-30) — public Docker downloads, searchable findings and platform-specific scan reports.
+- **v1.1.1** (2026-09-07) — fixes for publication, mirrors, scans and repository access.
+- **v1.1.0** (2026-06-10) — Go module, npm and Maven repositories and S3 audit events.
 - **v1.0.1** (2026-06-09) — security and robustness fixes: S3
   path-traversal rejection on object delete and multipart-abort cleanup,
   drift-purge trash moves deferred until after the purge transaction
@@ -837,17 +835,12 @@ builds and pushes `ghcr.io/vladoportos/omnirepo`):
   pipeline; upstream mirrors with drift purge; GC; OpenAPI 3.1 contract;
   SigV4 verifier; multi-stage Docker image with baked Trivy DB.
 
-Unreleased (on `main` after v1.0.1): Go module proxy, npm registry, and
-Maven repository protocols; S3 protocol-level audit events; shared
-protocol handler scaffolding (`internal/protocol/common`).
-
 ---
 
 ## Further reading
 
 - `/api/docs/` (at runtime) — Swagger UI for the REST API
 - [Scheduled mirror sync (external cron)](docs/operations/scheduled-sync.md) — worked `curl` + crontab + Kubernetes CronJob example for driving mirror syncs on a cadence
-- [Design specs](docs/design/specs/) — the original technology blueprint and the upstream-mirror design, with alternatives-considered commentary
 
 ## Reporting issues
 

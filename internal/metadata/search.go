@@ -3,8 +3,7 @@
 // SearchAll runs a ranked FTS5 MATCH across all 7 virtual tables
 // (repos_fts, artifacts_fts, cves_fts, rpm_fts, deb_fts, pypi_fts,
 // helm_fts). Per-arm LIMIT prevents any single table from dominating
-// results. The caller (API handler) enforces project-scope auth
-// filtering AFTER the DB returns results.
+// results. Scope each arm before ranking or grouping by advisory.
 //
 // sanitizeFTS5Query escapes special FTS5 operators and wraps every
 // word as a prefix-match token. The MATCH value is always passed as
@@ -29,11 +28,12 @@ type SearchResult struct {
 
 // SearchParams captures the request filters for SearchAll.
 type SearchParams struct {
-	Query    string // raw user input
-	Kind     string // filter by kind; empty = all
-	Severity string // filter by severity; empty = all (CVE only)
-	Project  string // filter by project; empty = all
-	Limit    int    // max results; caller clamps to [1, 200]
+	VisibleProjectIDs []int64 // nil for all projects, empty for no projects
+	Query             string  // raw user input
+	Kind              string  // filter by kind; empty = all
+	Severity          string  // filter by severity; empty = all (CVE only)
+	Project           string  // filter by project; empty = all
+	Limit             int     // max results; caller clamps to [1, 200]
 }
 
 // SearchAll performs a UNION ALL across all enabled FTS5 virtual tables,
@@ -69,10 +69,6 @@ func (db *DB) SearchAll(ctx context.Context, p SearchParams) ([]SearchResult, er
 	// guarantee that search NEVER surfaces soft-deleted owner data, even if
 	// a Prune missed a row or a row was inserted mid-soft-delete.
 	//
-	// All six per-protocol arms become INNER JOIN-based with a uniform
-	// `p.name = ?` project filter. The CVE arm uses an EXISTS subquery via
-	// the verified vulnerabilities → scans → repos → projects chain
-	// (vulnerabilities has NO direct repo_id column).
 	projectFilterExpr := ""
 	projectVals := []any{}
 	if p.Project != "" {
@@ -80,9 +76,25 @@ func (db *DB) SearchAll(ctx context.Context, p SearchParams) ([]SearchResult, er
 		projectVals = []any{p.Project}
 	}
 
+	if p.VisibleProjectIDs != nil {
+		if len(p.VisibleProjectIDs) == 0 {
+			return nil, nil
+		}
+		projectFilterExpr += " AND p.id IN (?" + strings.Repeat(",?", len(p.VisibleProjectIDs)-1) + ")"
+		for _, id := range p.VisibleProjectIDs {
+			projectVals = append(projectVals, id)
+		}
+	}
+	if p.Severity != "" {
+		if p.Kind != "" && p.Kind != "cve" {
+			return nil, nil
+		}
+		p.Kind = "cve"
+	}
+
 	if p.Kind == "" || p.Kind == "repo" {
 		addArm(arm{
-			sql: `SELECT * FROM (SELECT 'repo' AS kind, f.rowid AS entity_id, f.repo_name AS name, p.name AS location, '' AS severity, rank * 1.5 AS score, p.name AS project_name
+			sql: `SELECT * FROM (SELECT 'repo' AS kind, f.rowid AS entity_id, f.repo_name AS name, p.name || '/' || r.type || '/' || r.name AS location, '' AS severity, rank * 1.5 AS score, p.name AS project_name
 				FROM repos_fts f
 				INNER JOIN repos    r ON r.id = f.rowid
 				INNER JOIN projects p ON p.id = r.project_id
@@ -93,7 +105,7 @@ func (db *DB) SearchAll(ctx context.Context, p SearchParams) ([]SearchResult, er
 	}
 	if p.Kind == "" || p.Kind == "artifact" {
 		addArm(arm{
-			sql: `SELECT * FROM (SELECT 'artifact' AS kind, f.rowid AS entity_id, f.name, f.version AS location, '' AS severity, rank AS score, p.name AS project_name
+			sql: `SELECT * FROM (SELECT 'artifact' AS kind, f.rowid AS entity_id, f.name, p.name || '/' || r.type || '/' || r.name AS location, '' AS severity, rank AS score, p.name AS project_name
 				FROM artifacts_fts f
 				INNER JOIN repos    r ON r.id = f.repo_id
 				INNER JOIN projects p ON p.id = r.project_id
@@ -103,44 +115,41 @@ func (db *DB) SearchAll(ctx context.Context, p SearchParams) ([]SearchResult, er
 		})
 	}
 	if p.Kind == "" || p.Kind == "cve" {
-		// CVE arm — chain filter via EXISTS subquery walking
-		// vulnerabilities → scans → repos → projects. At least one live
-		// repo must own the CVE for it to surface (defense-in-depth that
-		// matches PruneRepoFTS's conditional cves_fts prune chain).
-		// vulnerabilities has NO direct repo_id column; the chain is
-		// load-bearing, NOT optional.
-		//
-		// LEFT JOIN vulnerabilities v ON v.cve_id = f.cve_id stays for the
-		// severity surfacing (existing behavior preserved). The EXISTS
-		// subquery is the new lifetime gate. Severity filter (if any) is
-		// appended verbatim from the prior implementation.
-		cveSeverityClause := ""
-		cveVals := []any{ftsQuery}
+		// Join to the same affected package, then select the most severe
+		// visible occurrence. Filtering after GROUP BY could hide a member's hit.
+		severityFilter := ""
+		vals := append([]any{ftsQuery}, projectVals...)
 		if p.Severity != "" {
-			cveSeverityClause = " AND v.severity = ?"
-			cveVals = append(cveVals, strings.ToUpper(p.Severity))
+			severities := strings.Split(strings.ToUpper(p.Severity), ",")
+			if len(severities) > 5 {
+				return nil, nil
+			}
+			severityFilter = " AND v.severity IN (?" + strings.Repeat(",?", len(severities)-1) + ")"
+			for _, level := range severities {
+				vals = append(vals, strings.TrimSpace(level))
+			}
 		}
-		cveVals = append(cveVals, perArmLimit)
 		addArm(arm{
-			sql: `SELECT * FROM (SELECT 'cve' AS kind, f.rowid AS entity_id, f.cve_id AS name, f.package AS location, COALESCE(v.severity, '') AS severity, rank AS score, '' AS project_name
+			sql: `SELECT * FROM (SELECT 'cve' AS kind, f.rowid AS entity_id, f.cve_id AS name,
+				v.package_name AS location,
+				CASE MIN(CASE v.severity WHEN 'CRITICAL' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 WHEN 'LOW' THEN 3 ELSE 4 END)
+					WHEN 0 THEN 'CRITICAL' WHEN 1 THEN 'HIGH' WHEN 2 THEN 'MEDIUM' WHEN 3 THEN 'LOW' ELSE 'UNKNOWN' END AS severity,
+				rank AS score, p.name AS project_name
 				FROM cves_fts f
-				LEFT JOIN vulnerabilities v ON v.cve_id = f.cve_id
-				WHERE cves_fts MATCH ?
-				  AND EXISTS (
-				    SELECT 1 FROM vulnerabilities v2
-				      INNER JOIN scans    s ON s.id = v2.scan_id
-				      INNER JOIN repos    r ON r.id = s.repo_id
-				      INNER JOIN projects p ON p.id = r.project_id
-				     WHERE v2.cve_id = f.cve_id
-				       AND r.deleted_at IS NULL
-				       AND p.deleted_at IS NULL
-				  )` + cveSeverityClause + ` GROUP BY f.cve_id LIMIT ?)`,
-			vals: cveVals,
+				JOIN vulnerabilities v ON v.cve_id = f.cve_id AND v.package_name = f.package
+				JOIN scans s ON s.id = v.scan_id
+				JOIN repos r ON r.id = s.repo_id
+				JOIN projects p ON p.id = r.project_id
+				WHERE cves_fts MATCH ? AND r.deleted_at IS NULL AND p.deleted_at IS NULL
+				  AND s.id = (SELECT MAX(last.id) FROM scans last WHERE last.repo_id=s.repo_id
+					AND last.artifact_kind=s.artifact_kind AND last.artifact_id=s.artifact_id AND last.status='done')
+				` + projectFilterExpr + severityFilter + ` GROUP BY f.cve_id LIMIT ?)`,
+			vals: append(vals, perArmLimit),
 		})
 	}
 	if p.Kind == "" || p.Kind == "rpm" {
 		addArm(arm{
-			sql: `SELECT * FROM (SELECT 'rpm' AS kind, f.rowid AS entity_id, f.name, f.version AS location, '' AS severity, rank AS score, p.name AS project_name
+			sql: `SELECT * FROM (SELECT 'rpm' AS kind, f.rowid AS entity_id, f.name, p.name || '/' || r.type || '/' || r.name AS location, '' AS severity, rank AS score, p.name AS project_name
 				FROM rpm_fts f
 				INNER JOIN repos    r ON r.id = f.repo_id
 				INNER JOIN projects p ON p.id = r.project_id
@@ -151,7 +160,7 @@ func (db *DB) SearchAll(ctx context.Context, p SearchParams) ([]SearchResult, er
 	}
 	if p.Kind == "" || p.Kind == "deb" {
 		addArm(arm{
-			sql: `SELECT * FROM (SELECT 'deb' AS kind, f.rowid AS entity_id, f.name, f.version AS location, '' AS severity, rank AS score, p.name AS project_name
+			sql: `SELECT * FROM (SELECT 'deb' AS kind, f.rowid AS entity_id, f.name, p.name || '/' || r.type || '/' || r.name AS location, '' AS severity, rank AS score, p.name AS project_name
 				FROM deb_fts f
 				INNER JOIN repos    r ON r.id = f.repo_id
 				INNER JOIN projects p ON p.id = r.project_id
@@ -162,7 +171,7 @@ func (db *DB) SearchAll(ctx context.Context, p SearchParams) ([]SearchResult, er
 	}
 	if p.Kind == "" || p.Kind == "pypi" {
 		addArm(arm{
-			sql: `SELECT * FROM (SELECT 'pypi' AS kind, f.rowid AS entity_id, f.name, f.version AS location, '' AS severity, rank AS score, p.name AS project_name
+			sql: `SELECT * FROM (SELECT 'pypi' AS kind, f.rowid AS entity_id, f.name, p.name || '/' || r.type || '/' || r.name AS location, '' AS severity, rank AS score, p.name AS project_name
 				FROM pypi_fts f
 				INNER JOIN repos    r ON r.id = f.repo_id
 				INNER JOIN projects p ON p.id = r.project_id
@@ -173,7 +182,7 @@ func (db *DB) SearchAll(ctx context.Context, p SearchParams) ([]SearchResult, er
 	}
 	if p.Kind == "" || p.Kind == "helm" {
 		addArm(arm{
-			sql: `SELECT * FROM (SELECT 'helm' AS kind, f.rowid AS entity_id, f.name, f.version AS location, '' AS severity, rank AS score, p.name AS project_name
+			sql: `SELECT * FROM (SELECT 'helm' AS kind, f.rowid AS entity_id, f.name, p.name || '/' || r.type || '/' || r.name AS location, '' AS severity, rank AS score, p.name AS project_name
 				FROM helm_fts f
 				INNER JOIN repos    r ON r.id = f.repo_id
 				INNER JOIN projects p ON p.id = r.project_id
@@ -184,13 +193,6 @@ func (db *DB) SearchAll(ctx context.Context, p SearchParams) ([]SearchResult, er
 	}
 
 	if len(arms) == 0 {
-		return nil, nil
-	}
-
-	// If a severity filter was requested but the query asked for a
-	// non-CVE kind, short-circuit to empty results — severity only applies
-	// to CVEs.
-	if p.Severity != "" && p.Kind != "" && p.Kind != "cve" {
 		return nil, nil
 	}
 

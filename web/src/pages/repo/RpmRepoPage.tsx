@@ -5,12 +5,10 @@
 
 import { useState, useMemo } from 'react';
 import { useParams } from 'react-router-dom';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { ExternalLink, Terminal, ShieldAlert, RefreshCw, Loader2 } from 'lucide-react';
+import { FirstScan } from '@/components/common/FirstScan';
+import { Terminal, RefreshCw, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
 import {
   Dialog,
   DialogContent,
@@ -26,15 +24,15 @@ import {
   ArtifactDigest,
 } from '@/components/common/ArtifactDetail';
 import { InlineSearch } from '@/components/common/InlineSearch';
-import { Dropzone } from '@/components/common/Dropzone';
+import { PackagePublishGuide } from '@/components/common/PackagePublishGuide';
 import { EmptyState } from '@/components/common/EmptyState';
 import { SnippetList } from '@/components/common/SnippetList';
+import { RepoContentList } from '@/components/common/RepoContentList';
 import { RepoPageLayout } from './RepoPageLayout';
 import { formatBytes, formatDate } from '@/lib/format';
-import { api, envelopeFromError, type ApiErrorEnvelope, ApiError } from '@/api/client';
+import { envelopeFromError, type ApiErrorEnvelope, ApiError } from '@/api/client';
 import {
   useRepoContentLoadMore,
-  useRepoScans,
   useRescanArtifact,
   useDeleteRpmPackage,
 } from '@/api/queries';
@@ -70,31 +68,17 @@ export function RpmRepoPage({ repo }: RpmRepoPageProps) {
   const { name: projectName } = useParams<{ name: string }>();
   const [filter, setFilter] = useState('');
   const [sort, setSort] = useState<SortState>({ column: 'name', direction: 'asc' });
-  const [syncOpen, setSyncOpen] = useState(false);
   const [selectedPkg, setSelectedPkg] = useState<RpmPackage | null>(null);
   // Row-delete: same confirm-dialog pattern as DockerRepoPage.
   const [pkgPendingDelete, setPkgPendingDelete] = useState<RpmPackage | null>(null);
   const [deleteError, setDeleteError] = useState<ApiErrorEnvelope | null>(null);
   const deletePkgMut = useDeleteRpmPackage(projectName ?? '', repo.name);
 
-  // Role-aware upload/scan permission gates.
-  const myRole = useRoleFor(projectName ?? '');
-  const isMaintainer = myRole === 'maintainer';
-  const canUpload = isMaintainer;
-  const canScan = isMaintainer;
+  const isMaintainer = useRoleFor(projectName ?? '') === 'maintainer';
   const hostname = window.location.host;
 
-  const {
-    items: contentRows,
-    total: contentTotal,
-    hasMore: contentHasMore,
-    loadMore: loadMoreContent,
-    isFetching: contentFetching,
-  } = useRepoContentLoadMore(projectName ?? '', 'rpm', repo.name, 100);
-  const { data: scansData } = useRepoScans(projectName ?? '', 'rpm', repo.name);
-  const scansCount = scansData?.length ?? 0;
-  const [rescanError, setRescanError] = useState<ApiErrorEnvelope | null>(null);
-  const qc = useQueryClient();
+  const content = useRepoContentLoadMore(projectName ?? '', 'rpm', repo.name);
+  const contentRows = content.items;
   // Per-row rescan for the content table. Tracks which row is in-flight
   // so we can show a spinner on just that button and disable only it —
   // mass-disabling the whole column while one RPM rescans would be
@@ -118,26 +102,6 @@ export function RpmRepoPage({ repo }: RpmRepoPageProps) {
       setRescanningID(null);
     }
   };
-  const rescanMutation = useMutation({
-    mutationFn: async () => {
-      if (contentRows.length === 0) {
-        throw new Error('no artifacts to scan');
-      }
-      const first = contentRows[0];
-      return api.post<void>(
-        `/projects/${encodeURIComponent(projectName ?? '')}/repos/rpm/${encodeURIComponent(repo.name)}/artifacts/${first.id}/rescan`,
-        {},
-      );
-    },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['repo-scans', projectName ?? '', 'rpm', repo.name] });
-      toast.success('Scan queued. Results will appear shortly.');
-      setRescanError(null);
-    },
-    onError: (err) => {
-      setRescanError(envelopeFromError(err, 'Failed to start scan.'));
-    },
-  });
   const packages: RpmPackage[] = useMemo(
     () =>
       contentRows.map((row) => {
@@ -194,7 +158,9 @@ export function RpmRepoPage({ repo }: RpmRepoPageProps) {
       name: 'Scan Status',
       render: (row) => <ContentScanBadge severity={row.scan_severity} />,
     },
-    {
+  ];
+  if (isMaintainer) {
+    columns.push({
       id: 'scan_action',
       name: '',
       className: 'w-28 text-right',
@@ -217,23 +183,14 @@ export function RpmRepoPage({ repo }: RpmRepoPageProps) {
           </Button>
         );
       },
-    },
-  ];
-
-  const handleUpload = async (file: File, onProgress: (pct: number) => void) => {
-    // Upload endpoint: PUT /projects/{project}/repos/{type}/{repo}/artifacts
-    await api.upload(
-      `/projects/${encodeURIComponent(projectName ?? '')}/repos/rpm/${encodeURIComponent(repo.name)}/artifacts`,
-      file,
-      onProgress,
-    );
-  };
+    });
+  }
 
   return (
     <RepoPageLayout repo={repo}>
       <div className="space-y-4">
         {/* Mirror Sync Now affordance. */}
-        {repo.is_mirror && (
+        {isMaintainer && repo.is_mirror && (
           <SyncNowButton
             projectName={projectName ?? ''}
             repoType="rpm"
@@ -243,23 +200,8 @@ export function RpmRepoPage({ repo }: RpmRepoPageProps) {
           />
         )}
 
-        {/* Actions — hidden on mirror repos. */}
-        {!repo.is_mirror && (
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setSyncOpen(true)}
-            >
-              <ExternalLink className="mr-1.5 size-4" />
-              Sync from URL
-            </Button>
-          </div>
-        )}
-
-        {/* Upload dropzone — hidden on mirror repos. */}
-        {!repo.is_mirror && (
-          <Dropzone onUpload={handleUpload} accept=".rpm" />
+        {isMaintainer && !repo.is_mirror && !content.isLoading && (
+          <PackagePublishGuide projectName={projectName ?? ''} repoName={repo.name} type="rpm" defaultOpen={contentRows.length === 0} />
         )}
 
         {/* Filter */}
@@ -270,69 +212,47 @@ export function RpmRepoPage({ repo }: RpmRepoPageProps) {
           className="max-w-sm"
         />
 
-        {/* Repo has artifacts but no scan results yet */}
-        {packages.length > 0 && scansCount === 0 && (
-          <>
-            <EmptyState
-              icon={ShieldAlert}
-              title="No scan results yet"
-              description="Run a scan to see vulnerability findings for this repository."
-              primaryCTA={{
-                label: 'Run first scan',
-                onClick: () => rescanMutation.mutate(),
-                disabled: !canScan || rescanMutation.isPending,
-                disabledHint: 'Maintainer role required',
-              }}
-            />
-            {rescanError && (
-              <ErrorEnvelopeRenderer envelope={rescanError} mode="inline" />
-            )}
-          </>
-        )}
+        {contentRows.length > 0 && <FirstScan projectName={projectName ?? ''} repo={repo} />}
 
-        {/* Package table — empty state when no artifacts yet */}
-        {packages.length === 0 ? (
-          canUpload ? (
-            <EmptyState
-              icon={Terminal}
-              title={
-                repo.is_mirror ? 'Mirror not yet synced' : 'No artifacts yet'
-              }
-              // On a mirror repo the snippet is
-              // pull-only (dnf config) — "Upload your first artifact
-              // using the snippet below" misled operators into thinking
-              // uploads were allowed. Retarget the description based on
-              // is_mirror: sync-hint for mirrors, upload-hint for locals.
-              description={
-                repo.is_mirror
-                  ? 'Click Sync now to pull from upstream, then use the snippet below to install from this mirror.'
-                  : 'Upload your first artifact using the snippet below.'
-              }
-            >
-              <SnippetList
-                repoType="rpm"
-                projectName={projectName ?? ''}
-                repoName={repo.name}
-                hostname={hostname}
-                className="w-full max-w-2xl"
+        <RepoContentList content={content} unit="packages">
+          {packages.length === 0 ? (
+            isMaintainer ? (
+              <EmptyState
+                icon={Terminal}
+                title={
+                  repo.is_mirror ? 'Mirror not yet synced' : 'No artifacts yet'
+                }
+                description={
+                  repo.is_mirror
+                    ? 'Click Sync now to pull from upstream, then use the snippet below to install from this mirror.'
+                    : 'Use the publish instructions above to add your first artifact.'
+                }
+              >
+                <SnippetList
+                  repoType="rpm"
+                  projectName={projectName ?? ''}
+                  repoName={repo.name}
+                  hostname={hostname}
+                  hidePush
+                  className="w-full max-w-2xl"
+                />
+              </EmptyState>
+            ) : (
+              <EmptyState
+                icon={Terminal}
+                title="No artifacts yet"
+                description={
+                  repo.is_mirror
+                    ? 'Ask a maintainer to sync this mirror from upstream.'
+                    : 'Ask a maintainer to upload an artifact.'
+                }
               />
-            </EmptyState>
+            )
           ) : (
-            <EmptyState
-              icon={Terminal}
-              title="No artifacts yet"
-              description={
-                repo.is_mirror
-                  ? 'Ask a maintainer to sync this mirror from upstream.'
-                  : 'Ask a maintainer to upload an artifact.'
-              }
-            />
-          )
-        ) : (
-          <>
             <DataTable
               columns={columns}
               data={filtered}
+              emptyMessage="No loaded packages match the filter."
               sort={sort}
               onSort={(col, dir) => setSort({ column: col, direction: dir })}
               stickyFirstColumn
@@ -374,7 +294,7 @@ export function RpmRepoPage({ repo }: RpmRepoPageProps) {
                   }
                   downloadLabel="Download RPM"
                   onDelete={
-                    canUpload && row.filename
+                    isMaintainer && row.filename
                       ? () => {
                           setDeleteError(null);
                           setPkgPendingDelete(row);
@@ -389,63 +309,9 @@ export function RpmRepoPage({ repo }: RpmRepoPageProps) {
                 />
               )}
             />
-            {/* Pagination footer. "Showing N of M" + Load more. Filter
-                applies client-side to whatever has been loaded, so total
-                counts loaded-window rather than total-filtered rows. */}
-            <div className="flex items-center justify-between px-1 pt-2 text-xs text-muted-foreground">
-              <span>
-                Showing {packages.length.toLocaleString()} of{' '}
-                {contentTotal.toLocaleString()}
-              </span>
-              {contentHasMore && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={loadMoreContent}
-                  disabled={contentFetching}
-                >
-                  {contentFetching ? (
-                    <Loader2 className="mr-1.5 size-3.5 animate-spin" />
-                  ) : null}
-                  Load more
-                </Button>
-              )}
-            </div>
-          </>
-        )}
-
+          )}
+        </RepoContentList>
       </div>
-
-      {/* Sync dialog */}
-      <Dialog open={syncOpen} onOpenChange={setSyncOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Sync from URL</DialogTitle>
-            <DialogDescription>
-              Download RPM packages from an external repository URL.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="space-y-3 py-2">
-            <div className="space-y-1.5">
-              <Label>Source URL</Label>
-              <Input placeholder="https://mirror.example.com/centos/9/BaseOS/x86_64/os/" />
-            </div>
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setSyncOpen(false)}>
-              Cancel
-            </Button>
-            <Button
-              onClick={() => {
-                toast.info('Sync requested (API not yet connected).');
-                setSyncOpen(false);
-              }}
-            >
-              Sync
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
 
       {/* Delete-package confirm (wired to
           DELETE /api/v1/projects/{name}/repos/rpm/{repo}/packages/{filename}). */}

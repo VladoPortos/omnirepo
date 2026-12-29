@@ -99,13 +99,19 @@ func TestRepoContent_DockerIndexTag_AggregatesChildrenScans(t *testing.T) {
 	repoID, _ := s.deps.Repos.Create(ctx, pid, "docker", "idx", "", nil, nil, nil)
 
 	// Seed two child image manifests with one known scan each.
-	indexBody := []byte(`{"manifests":[{"digest":"sha256:child-amd64"},{"digest":"sha256:child-arm64"}]}`)
+	indexBody := []byte(`{"manifests":[
+		{"digest":"sha256:child-amd64","platform":{"os":"linux","architecture":"amd64"}},
+		{"digest":"sha256:child-amd64"},
+		{"digest":"sha256:child-arm64","platform":{"os":"linux","architecture":"arm64","variant":"v8"}},
+		{"digest":"sha256:attestation"}
+	]}`)
+	seedScanManifest(t, s, repoID, "sha256:child-amd64", testDockerImage)
+	seedScanManifest(t, s, repoID, "sha256:child-arm64", testDockerImage)
+	seedScanManifest(t, s, repoID, "sha256:attestation", `{"layers":[{"mediaType":"application/vnd.in-toto+json"}]}`)
 	if _, err := s.db.Writer.ExecContext(ctx,
 		`INSERT INTO docker_manifests(digest, repo_id, media_type, body, size_bytes, ref_count) VALUES
-		 ('sha256:child-amd64', ?, 'application/vnd.oci.image.manifest.v1+json', X'7b7d', 100, 1),
-		 ('sha256:child-arm64', ?, 'application/vnd.oci.image.manifest.v1+json', X'7b7d', 100, 1),
 		 ('sha256:index',       ?, 'application/vnd.oci.image.index.v1+json',    ?,       200, 0)`,
-		repoID, repoID, repoID, indexBody,
+		repoID, indexBody,
 	); err != nil {
 		t.Fatalf("seed manifests: %v", err)
 	}
@@ -117,11 +123,16 @@ func TestRepoContent_DockerIndexTag_AggregatesChildrenScans(t *testing.T) {
 	}
 	// amd64 child: done, 1 high CVE.  arm64 child: done, 2 medium CVEs.
 	// Aggregate rollup must therefore show status=done, high=1, medium=2.
+	// Legacy manual rescans of skipped indexes and attestations must not
+	// mask the child results or supply a report for the entire index.
 	if _, err := s.db.Writer.ExecContext(ctx,
 		`INSERT INTO scans(repo_id, artifact_kind, artifact_id, status, severity_summary_json, finished_at) VALUES
+		 (?, 'docker', 'sha256:index', 'done', '{}', CURRENT_TIMESTAMP),
+		 (?, 'docker', 'sha256:attestation', 'failed', '{}', CURRENT_TIMESTAMP),
+		 (?, 'docker', 'sha256:child-amd64', 'done', '{"critical":42}', CURRENT_TIMESTAMP),
 		 (?, 'docker', 'sha256:child-amd64', 'done', '{"critical":0,"high":1,"medium":0,"low":0}', CURRENT_TIMESTAMP),
 		 (?, 'docker', 'sha256:child-arm64', 'done', '{"critical":0,"high":0,"medium":2,"low":0}', CURRENT_TIMESTAMP)`,
-		repoID, repoID,
+		repoID, repoID, repoID, repoID, repoID,
 	); err != nil {
 		t.Fatalf("seed scans: %v", err)
 	}
@@ -151,6 +162,41 @@ func TestRepoContent_DockerIndexTag_AggregatesChildrenScans(t *testing.T) {
 	if counts["high"].(float64) != 1 || counts["medium"].(float64) != 2 {
 		t.Errorf("severity_counts=%v, want high=1 medium=2", counts)
 	}
+	if _, ok := row["latest_scan_id"]; ok {
+		t.Fatal("index points to an unrelated scan report")
+	}
+	platforms, _ := extra["platform_scans"].([]any)
+	if len(platforms) != 2 {
+		t.Fatalf("expected two platform reports, got %v", platforms)
+	}
+	for _, platform := range platforms {
+		p := platform.(map[string]any)
+		var digest string
+		if err := s.db.Reader.QueryRowContext(ctx, `SELECT artifact_id FROM scans WHERE id=?`, p["scan_id"]).Scan(&digest); err != nil {
+			t.Fatal(err)
+		}
+		wantPlatform := map[string]string{"sha256:child-amd64": "linux/amd64", "sha256:child-arm64": "linux/arm64/v8"}[digest]
+		if p["digest"] != digest || p["platform"] != wantPlatform || p["status"] != "done" || p["severity"] == "critical" {
+			t.Errorf("incorrect platform report %v", p)
+		}
+	}
+
+	// If only metadata remains locally, stale child and index scans cannot
+	// establish that an image is clean.
+	if _, err := s.db.Writer.ExecContext(ctx,
+		`DELETE FROM docker_manifests WHERE repo_id=? AND digest IN ('sha256:child-amd64','sha256:child-arm64')`,
+		repoID); err != nil {
+		t.Fatal(err)
+	}
+	_, raw = s.doRaw(t, "GET", "/api/v1/projects/idxproj/repos/docker/idx/content", cookie, nil)
+	page.Items = nil
+	if err := json.Unmarshal(raw, &page); err != nil || len(page.Items) != 1 {
+		t.Fatalf("bad response: %s (%v)", raw, err)
+	}
+	if page.Items[0]["scan_severity"] != nil || page.Items[0]["latest_scan_id"] != nil ||
+		page.Items[0]["extra"].(map[string]any)["platform_scans"] != nil {
+		t.Fatalf("index with no runnable platform has reports: %s", raw)
+	}
 }
 
 // TestRepoContent_DockerIndexTag_ScanningWinsOverDone pins the status
@@ -168,12 +214,12 @@ func TestRepoContent_DockerIndexTag_ScanningWinsOverDone(t *testing.T) {
 	repoID, _ := s.deps.Repos.Create(ctx, pid, "docker", "idx", "", nil, nil, nil)
 
 	indexBody := []byte(`{"manifests":[{"digest":"sha256:child-a"},{"digest":"sha256:child-b"}]}`)
+	seedScanManifest(t, s, repoID, "sha256:child-a", testDockerImage)
+	seedScanManifest(t, s, repoID, "sha256:child-b", testDockerImage)
 	if _, err := s.db.Writer.ExecContext(ctx,
 		`INSERT INTO docker_manifests(digest, repo_id, media_type, body, size_bytes, ref_count) VALUES
-		 ('sha256:child-a', ?, 'application/vnd.oci.image.manifest.v1+json', X'7b7d', 100, 1),
-		 ('sha256:child-b', ?, 'application/vnd.oci.image.manifest.v1+json', X'7b7d', 100, 1),
 		 ('sha256:index2',  ?, 'application/vnd.docker.distribution.manifest.list.v2+json', ?, 200, 0)`,
-		repoID, repoID, repoID, indexBody,
+		repoID, indexBody,
 	); err != nil {
 		t.Fatalf("seed manifests: %v", err)
 	}
@@ -206,6 +252,31 @@ func TestRepoContent_DockerIndexTag_ScanningWinsOverDone(t *testing.T) {
 	}
 	if got := page.Items[0]["scan_severity"]; got != "scanning" {
 		t.Errorf("scan_severity=%v, want 'scanning'", got)
+	}
+
+	for _, tc := range []struct{ status, summary, want string }{
+		{"failed", "{}", "failed"},
+		{"done", `{"unknown":2}`, "unknown"},
+		{"done", `{"unknown":0}`, "clean"},
+	} {
+		if _, err := s.db.Writer.ExecContext(ctx,
+			`UPDATE scans SET status=?, severity_summary_json=? WHERE repo_id=? AND artifact_id='sha256:child-b'`,
+			tc.status, tc.summary, repoID); err != nil {
+			t.Fatal(err)
+		}
+		_, raw := s.doRaw(t, "GET", "/api/v1/projects/idxproj2/repos/docker/idx/content", cookie, nil)
+		if err := json.Unmarshal(raw, &page); err != nil || len(page.Items) != 1 {
+			t.Fatalf("bad response: %s (%v)", raw, err)
+		}
+		if got := page.Items[0]["scan_severity"]; got != tc.want {
+			t.Errorf("scan_severity=%v, want %s", got, tc.want)
+		}
+		if tc.want == "unknown" {
+			counts := page.Items[0]["extra"].(map[string]any)["severity_counts"].(map[string]any)
+			if counts["unknown"] != float64(2) {
+				t.Errorf("unknown count lost: %v", counts)
+			}
+		}
 	}
 }
 

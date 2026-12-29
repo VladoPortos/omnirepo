@@ -9,6 +9,26 @@ for security fixes against an active minor.
 
 ## [Unreleased]
 
+## [v1.2.0] — 2026-12-30
+
+### Added
+- Download a Linux amd64 Docker image and SHA-256 checksum directly from GitHub Releases without a registry account ([#134](https://github.com/VladoPortos/omnirepo/issues/134)).
+- Open Findings from the dashboard or sidebar. Search by advisory, package, repository or artifact, filter by severity and available fixes, and open the matching report with its installed and fixed versions.
+
+### Fixed
+- Count the latest successful scan of each existing artifact. Scope search and findings to visible projects before limiting results.
+- Rescan the stored platform manifests of multi-platform Docker images and link their reports. Show failures, missing coverage and unknown severity explicitly.
+- Keep report filters, scan history, repository sorting, pagination and package publishing controls consistent across desktop and mobile.
+- Return the request allowance after a successful password check. Failed attempts and concurrent checks remain limited.
+
+### Changed
+- Start the release image and check setup, health, the embedded UI and the bundled Trivy database before promoting registry tags. Test pulls without saved credentials and report when registry access is restricted.
+- A named Docker volume is the default in the quick start. Existing bind mounts must be writable by UID 1000.
+
+### Upgrade notes
+- Check private mirror and image sources before upgrading. The outbound HTTP transport now requires publicly routable destinations for these requests. Synchronization and external image pulls from internal addresses can fail.
+- Set `server.http_enabled` to `false` for HTTPS-only deployments.
+
 ## [v1.1.1] — 2026-09-07
 
 ### Security
@@ -222,7 +242,9 @@ Helm, RAW, S3 (SigV4), and Git on one HTTP/HTTPS port.
 - 5 phases, 52 plans, 175 requirements, 230 commits
   (2026-04-14 → 2026-04-17).
 
-[Unreleased]: https://github.com/VladoPortos/omnirepo/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/VladoPortos/omnirepo/compare/v1.2.0...HEAD
+[v1.2.0]: https://github.com/VladoPortos/omnirepo/compare/v1.1.1...v1.2.0
+[v1.1.1]: https://github.com/VladoPortos/omnirepo/compare/v1.1.0...v1.1.1
 [v1.1.0]: https://github.com/VladoPortos/omnirepo/compare/v1.0.1...v1.1.0
 [v1.0.1]: https://github.com/VladoPortos/omnirepo/compare/v1.0.0...v1.0.1
 [v1.0.0]: https://github.com/VladoPortos/omnirepo/releases/tag/v1.0.0

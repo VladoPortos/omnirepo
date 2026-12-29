@@ -79,7 +79,7 @@ jobs:
       - name: Real-server browser smoke
         working-directory: web
         # Playwright boots the built Go server on an isolated mktemp data root.
-        run: npx playwright test e2e/login.spec.ts e2e/projects.spec.ts e2e/upload.spec.ts --project=chromium
+        run: npx playwright test e2e/login.spec.ts e2e/projects.spec.ts e2e/upload.spec.ts e2e/findings.spec.ts --project=chromium
 
       # Phase 4 D-28: spike retired; production gogit+gitkit backends are
       # covered by the default `make test` unit suite. No dedicated job.

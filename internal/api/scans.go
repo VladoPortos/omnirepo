@@ -4,7 +4,7 @@
 // auth):
 //
 //	POST /api/v1/projects/{name}/repos/{type}/{repo}/artifacts/{id}/rescan
-//	    → enqueue a fresh scans row; returns 202 + {scan_id}
+//	    → enqueue scans and return 202 + {scan_id, scan_ids}
 //	GET  /api/v1/projects/{name}/repos/{type}/{repo}/artifacts/{id}/scans
 //	    → list scans for an artifact (newest first, no body)
 //	GET  /api/v1/scans/{id}
@@ -39,6 +39,7 @@ import (
 	"github.com/vladoportos/omnirepo/internal/auth"
 	authmw "github.com/vladoportos/omnirepo/internal/auth/middleware"
 	"github.com/vladoportos/omnirepo/internal/metadata"
+	"github.com/vladoportos/omnirepo/internal/scan"
 )
 
 // ScansDeps carries the dependencies the scan REST endpoints need beyond
@@ -246,6 +247,28 @@ func (d Deps) resolveArtifactRepo(w http.ResponseWriter, r *http.Request) (*meta
 		writeJSONError(w, r, http.StatusForbidden, ErrForbidden, "not a project member")
 		return nil, "", false
 	}
+	// Package URLs use row IDs, but both the scan worker and the history
+	// query key on filenames. Preserve GETs using a literal filename.
+	switch rr.Type {
+	case "rpm", "deb", "pypi", "helm":
+		id, err := strconv.ParseInt(artifactID, 10, 64)
+		if err != nil && r.Method == http.MethodGet {
+			break
+		}
+		if err != nil || id <= 0 {
+			writeJSONError(w, r, http.StatusNotFound, ErrNotFound, "artifact not found")
+			return nil, "", false
+		}
+		artifactID, err = d.lookupPackageFilename(r.Context(), rr.Type, rr.ID, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			writeJSONError(w, r, http.StatusNotFound, ErrNotFound, "artifact not found")
+			return nil, "", false
+		}
+		if err != nil {
+			writeJSONError(w, r, http.StatusInternalServerError, ErrInternal, "")
+			return nil, "", false
+		}
+	}
 	return rr, artifactID, true
 }
 
@@ -277,7 +300,8 @@ func (d Deps) actorIsProjectMember(ctx context.Context, actor auth.Actor, projec
 	return n > 0
 }
 
-// handleRescan enqueues a fresh scan row for the artifact and kicks the pool.
+// handleRescan enqueues one scan per runnable image in a Docker index,
+// or one scan for the requested artifact, and kicks the pool once.
 func (d Deps) handleRescan(w http.ResponseWriter, r *http.Request) {
 	repo, artifactID, ok := d.resolveArtifactRepo(w, r)
 	if !ok {
@@ -299,26 +323,47 @@ func (d Deps) handleRescan(w http.ResponseWriter, r *http.Request) {
 			"Vulnerability scanning is not available: the Trivy database has not been installed. An administrator must upload a DB tarball or pull the latest DB at /admin/trivy before the first scan.")
 		return
 	}
-	// Package-style repos (rpm/deb/pypi/helm) store scans.artifact_id as the
-	// on-disk filename (auto-scan at upload time uses `res.filename`), but the
-	// REST URL pins the {id} param to the DB row's PK for stable linkability.
-	// Translate row-id → filename so the scan pool's materializePackage can
-	// find the archive on disk. Docker / raw keep the URL param as-is (digest
-	// / raw path respectively).
-	switch kind {
-	case "rpm", "deb", "pypi", "helm":
-		fn, lookupErr := d.lookupPackageFilename(r.Context(), kind, repo.ID, artifactID)
-		if lookupErr != nil {
-			writeJSONError(w, r, http.StatusNotFound, ErrNotFound, "artifact not found")
+	ids := []string{artifactID}
+	if kind == "docker" {
+		manifest, err := metadata.NewDockerManifestsRepo(d.DB).GetByDigest(r.Context(), repo.ID, artifactID)
+		if err != nil {
+			writeJSONError(w, r, http.StatusInternalServerError, ErrInternal, "")
 			return
 		}
-		artifactID = fn
+		if manifest == nil {
+			writeJSONError(w, r, http.StatusNotFound, ErrNotFound, "manifest not found")
+			return
+		}
+		runnable, reason := scan.IsScannableManifest(manifest.Body)
+		if reason == scan.SkipReasonIndex || isIndexMediaType(manifest.MediaType) {
+			children, err := d.indexPlatformScans(r.Context(), repo.ID, manifest.Body)
+			if err != nil {
+				writeJSONError(w, r, http.StatusInternalServerError, ErrInternal, "")
+				return
+			}
+			ids = ids[:0]
+			for _, child := range children {
+				ids = append(ids, child.Digest)
+			}
+		} else if !runnable {
+			ids = nil
+		}
+		if len(ids) == 0 {
+			writeJSONError(w, r, http.StatusBadRequest, ErrValidationFailed,
+				"No scannable image layers are available in this repository for the requested digest.")
+			return
+		}
 	}
-	var sid int64
+	scanIDs := make([]int64, 0, len(ids))
 	if err := d.DB.WriteTx(r.Context(), func(tx *sql.Tx) error {
-		s, err := d.ScanDeps.Scans.Enqueue(r.Context(), tx, repo.ID, kind, artifactID)
-		sid = s
-		return err
+		for _, id := range ids {
+			sid, err := d.ScanDeps.Scans.Enqueue(r.Context(), tx, repo.ID, kind, id)
+			if err != nil {
+				return err
+			}
+			scanIDs = append(scanIDs, sid)
+		}
+		return nil
 	}); err != nil {
 		writeJSONError(w, r, http.StatusInternalServerError, ErrInternal, "")
 		return
@@ -332,17 +377,20 @@ func (d Deps) handleRescan(w http.ResponseWriter, r *http.Request) {
 			Kind:        audit.EvtScanStarted,
 			ActorUserID: &uid,
 			TargetKind:  "scan",
-			TargetID:    strconv.FormatInt(sid, 10),
+			TargetID:    strconv.FormatInt(scanIDs[0], 10),
 			Outcome:     "enqueued",
 			Details: map[string]any{
 				"repo_id":       repo.ID,
 				"artifact_kind": kind,
-				"artifact_id":   artifactID,
+				"artifact_id":   ids[0],
+				"requested_id":  artifactID,
+				"enqueued":      len(ids),
 				"reason":        "manual_rescan",
 			},
 		})
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"scan_id": sid})
+	// The original scan_id remains usable by clients polling a single job.
+	writeJSON(w, http.StatusAccepted, map[string]any{"scan_id": scanIDs[0], "scan_ids": scanIDs})
 }
 
 // trivyDBInstalled returns true when the Trivy DB directory contains the
@@ -360,11 +408,7 @@ func (d Deps) trivyDBInstalled() bool {
 // artifact given (kind, repo_id, row-id). Returns the filename the scan
 // pipeline expects as its artifact_id token. The mapping mirrors the
 // auto-scan enqueue sites (e.g. rpm/put.go passes res.filename).
-func (d Deps) lookupPackageFilename(ctx context.Context, kind string, repoID int64, rowID string) (string, error) {
-	id, perr := strconv.ParseInt(rowID, 10, 64)
-	if perr != nil || id <= 0 {
-		return "", fmt.Errorf("invalid artifact id %q", rowID)
-	}
+func (d Deps) lookupPackageFilename(ctx context.Context, kind string, repoID, id int64) (string, error) {
 	var table string
 	switch kind {
 	case "rpm":
@@ -384,9 +428,6 @@ func (d Deps) lookupPackageFilename(ctx context.Context, kind string, repoID int
 		"SELECT filename FROM "+table+" WHERE id=? AND repo_id=?",
 		id, repoID,
 	).Scan(&filename)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", fmt.Errorf("artifact %d not found in repo %d", id, repoID)
-	}
 	if err != nil {
 		return "", fmt.Errorf("%s lookup: %w", table, err)
 	}
@@ -621,9 +662,9 @@ func (d Deps) listRepoArtifactIDs(ctx context.Context, kind string, repoID int64
 	var query string
 	switch kind {
 	case "docker":
-		// Dedup by digest — a single manifest can be tagged many times,
-		// and we only need to scan each content-addressed manifest once.
-		query = `SELECT DISTINCT digest FROM docker_manifests WHERE repo_id=?`
+		// The primary key is (repo_id, digest). Child manifests already
+		// have their own rows, even when only their index is tagged.
+		query = `SELECT digest, body FROM docker_manifests WHERE repo_id=?`
 	case "raw":
 		query = `SELECT path FROM raw_files WHERE repo_id=?`
 	case "rpm":
@@ -645,7 +686,15 @@ func (d Deps) listRepoArtifactIDs(ctx context.Context, kind string, repoID int64
 	out := make([]string, 0, 32)
 	for rows.Next() {
 		var id string
-		if err := rows.Scan(&id); err != nil {
+		if kind == "docker" {
+			var body []byte
+			if err := rows.Scan(&id, &body); err != nil {
+				return nil, err
+			}
+			if ok, _ := scan.IsScannableManifest(body); !ok {
+				continue
+			}
+		} else if err := rows.Scan(&id); err != nil {
 			return nil, err
 		}
 		if id == "" {

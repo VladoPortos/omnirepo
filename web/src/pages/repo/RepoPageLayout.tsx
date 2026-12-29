@@ -5,8 +5,8 @@
  */
 
 import { useState, type ReactNode } from 'react';
-import { useParams } from 'react-router-dom';
-import { Settings, Trash2, AlertTriangle } from 'lucide-react';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Settings, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 import { Button } from '@/components/ui/button';
@@ -85,8 +85,16 @@ function itemUnit(type: RepoType, n: number): string {
 
 export function RepoPageLayout({ repo, children, scanContent }: RepoPageLayoutProps) {
   const { name: projectName } = useParams<{ name: string }>();
-  const [tab, setTab] = useState('content');
-  const [wipeOpen, setWipeOpen] = useState(false);
+  const navigate = useNavigate();
+  const [params, setParams] = useSearchParams();
+  const requestedTab = params.get('tab');
+  const tab = requestedTab === 'scan' || requestedTab === 'settings' ? requestedTab : 'content';
+  function setTab(value: string) {
+    const next = new URLSearchParams(params);
+    if (value === 'content') next.delete('tab');
+    else next.set('tab', value);
+    setParams(next, { replace: true });
+  }
   const [deleteOpen, setDeleteOpen] = useState(false);
   const patchRepo = usePatchRepo();
   const deleteRepo = useDeleteRepo();
@@ -149,7 +157,7 @@ export function RepoPageLayout({ repo, children, scanContent }: RepoPageLayoutPr
       </div>
 
       {/* Tabs */}
-      <Tabs defaultValue="content" value={tab} onValueChange={setTab}>
+      <Tabs value={tab} onValueChange={setTab}>
         <TabsList>
           <TabsTrigger value="content">Content</TabsTrigger>
           <TabsTrigger value="scan">Scan Results</TabsTrigger>
@@ -288,18 +296,6 @@ export function RepoPageLayout({ repo, children, scanContent }: RepoPageLayoutPr
                 <h3 className="text-sm font-semibold text-destructive">Danger Zone</h3>
                 <div className="flex items-center justify-between">
                   <div>
-                    <p className="text-sm font-medium">Wipe all contents</p>
-                    <p className="text-xs text-muted-foreground">
-                      Remove all artifacts. Repository structure is preserved.
-                    </p>
-                  </div>
-                  <Button variant="destructive" size="sm" onClick={() => setWipeOpen(true)}>
-                    <Trash2 className="mr-1.5 size-4" />
-                    Wipe
-                  </Button>
-                </div>
-                <div className="flex items-center justify-between">
-                  <div>
                     <p className="text-sm font-medium">Delete repository</p>
                     <p className="text-xs text-muted-foreground">
                       Permanently delete this repository and all data.
@@ -315,34 +311,6 @@ export function RepoPageLayout({ repo, children, scanContent }: RepoPageLayoutPr
           </div>
         </TabsContent>
       </Tabs>
-
-      {/* Wipe confirmation dialog */}
-      <Dialog open={wipeOpen} onOpenChange={setWipeOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Wipe Repository Contents</DialogTitle>
-            <DialogDescription>
-              This will remove all artifacts from <strong>{repo.name}</strong>. This action moves
-              content to trash and can be recovered within the retention period.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setWipeOpen(false)}>
-              Cancel
-            </Button>
-            <Button
-              variant="destructive"
-              onClick={() => {
-                toast.info('Wipe requested (API not yet connected).');
-                setWipeOpen(false);
-              }}
-            >
-              <AlertTriangle className="mr-1.5 size-4" />
-              Wipe Contents
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
 
       {/* Delete confirmation dialog */}
       <Dialog open={deleteOpen} onOpenChange={setDeleteOpen}>
@@ -366,7 +334,7 @@ export function RepoPageLayout({ repo, children, scanContent }: RepoPageLayoutPr
                   {
                     onSuccess: () => {
                       toast.success('Repository deleted.');
-                      window.history.back();
+                      navigate('/projects/' + encodeURIComponent(projectName ?? ''), { replace: true });
                     },
                     onError: (err) => {
                       const msg = err instanceof ApiError ? err.detail : 'Unknown error';

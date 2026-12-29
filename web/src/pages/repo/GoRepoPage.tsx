@@ -35,11 +35,12 @@ import {
   DialogDescription,
   DialogFooter,
 } from '@/components/ui/dialog';
+import { RepoContentList } from '@/components/common/RepoContentList';
 import { RepoPageLayout } from './RepoPageLayout';
 import { formatBytes, formatDate } from '@/lib/format';
 import { escapeGoModulePath } from '@/lib/gomod';
 import { envelopeFromError, type ApiErrorEnvelope } from '@/api/client';
-import { useRepoContent, useDeleteGoModuleVersion } from '@/api/queries';
+import { useRepoContentLoadMore, useDeleteGoModuleVersion } from '@/api/queries';
 import { useRoleFor } from '@/hooks/useAuth';
 import type { Repo } from '@/api/types';
 
@@ -88,11 +89,12 @@ export function GoRepoPage({ repo }: GoRepoPageProps) {
   const canDelete = isMaintainer;
   const hostname = window.location.host;
 
-  const { data: contentRows } = useRepoContent(projectName ?? '', 'go', repo.name);
+  const content = useRepoContentLoadMore(projectName ?? '', 'go', repo.name);
+  const contentRows = content.items;
 
   const rows: GoModuleVersion[] = useMemo(
     () =>
-      (contentRows ?? []).map((row) => {
+      contentRows.map((row) => {
         const e = (row.extra ?? {}) as Record<string, unknown>;
         return {
           module: row.name,
@@ -201,30 +203,35 @@ export function GoRepoPage({ repo }: GoRepoPageProps) {
           className="max-w-sm"
         />
 
-        {/* Module-version table — empty state when nothing published yet */}
-        {rows.length === 0 ? (
-          <EmptyState
-            icon={Terminal}
-            title="No modules yet"
-            description="Publish your first module version using the snippets below."
-          >
-            <SnippetList
-              repoType="go"
-              projectName={projectName ?? ''}
-              repoName={repo.name}
-              hostname={hostname}
-              className="w-full max-w-2xl"
+        <RepoContentList content={content} unit="module versions">
+          {rows.length === 0 ? (
+            <EmptyState
+              icon={Terminal}
+              title="No modules yet"
+              description={isMaintainer
+                ? 'Publish your first module version using the snippets below.'
+                : 'Ask a maintainer to publish a module.'}
+            >
+              {isMaintainer && (
+                <SnippetList
+                  repoType="go"
+                  projectName={projectName ?? ''}
+                  repoName={repo.name}
+                  hostname={hostname}
+                  className="w-full max-w-2xl"
+                />
+              )}
+            </EmptyState>
+          ) : (
+            <DataTable
+              columns={columns}
+              data={filtered}
+              sort={sort}
+              onSort={(col, dir) => setSort({ column: col, direction: dir })}
+              emptyMessage="No loaded module versions match the filter."
             />
-          </EmptyState>
-        ) : (
-          <DataTable
-            columns={columns}
-            data={filtered}
-            sort={sort}
-            onSort={(col, dir) => setSort({ column: col, direction: dir })}
-            emptyMessage="No module versions match the filter."
-          />
-        )}
+          )}
+        </RepoContentList>
       </div>
 
       {/* Delete-version confirm (wired to

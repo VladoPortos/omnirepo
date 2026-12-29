@@ -153,6 +153,7 @@ export function useRescanRepo(
       qc.invalidateQueries({
         queryKey: ['repo-scans', projectName, repoType, repoName],
       });
+      qc.invalidateQueries({ queryKey: ['repo-content', projectName, repoType, repoName] });
     },
   });
 }
@@ -166,6 +167,8 @@ export function useScan(scanID: number | null | undefined) {
     queryKey: ['scan', scanID ?? 0],
     enabled: scanID != null && scanID > 0,
     queryFn: () => api.get<Scan>(`/scans/${scanID}`),
+    refetchInterval: ({ state }) =>
+      state.data?.status === 'running' || state.data?.status === 'pending' ? 3_000 : false,
   });
 }
 
@@ -552,6 +555,8 @@ export function useRepoContentLoadMore(
     isLoading: q.isLoading,
     isFetching: q.isFetching,
     error: q.error,
+    refetch: q.refetch,
+    isFetchNextPageError: q.isFetchNextPageError,
   };
 }
 

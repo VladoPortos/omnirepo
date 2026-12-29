@@ -1,10 +1,10 @@
 openapi: "3.1.0"
 info:
   title: OmniRepo API
-  version: "1.0.0"
+  version: "1.2.0"
   description: |
     REST API for OmniRepo — self-hosted artifact repository server.
-    Serves OCI/Docker, RPM, APT/Debian, PyPI, Helm, RAW, S3, and Git
+    Serves OCI/Docker, RPM, APT/Debian, PyPI, Helm, Go, npm, Maven, RAW, S3, and Git
     from a single container on one HTTP/HTTPS port.
 
 servers:
@@ -706,26 +706,52 @@ components:
         type: string
 
     # -- Dashboard --
+    Finding:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        scan_id: { type: integer, format: int64 }
+        artifact_id: { type: string }
+        cve_id: { type: string }
+        severity: { type: string }
+        package: { type: string }
+        package_version: { type: string }
+        fixed_version: { type: string }
+        project: { type: string }
+        repo: { type: string }
+        repo_type: { type: string }
+        occurrences: { type: integer, minimum: 1 }
     DashboardResponse:
       type: object
       properties:
-        storage_used:
-          type: integer
-          format: int64
-        storage_total:
-          type: integer
-          format: int64
-        repo_count:
-          type: integer
-        user_count:
-          type: integer
-        scan_findings_summary:
+        storage_used_bytes: { type: integer, format: int64 }
+        storage_total_bytes: { type: integer, format: int64 }
+        project_count: { type: integer }
+        repo_count: { type: integer }
+        user_count: { type: integer }
+        scan_findings:
           type: object
-          additionalProperties: true
+          description: Number of scanned artifacts and current occurrence counts by severity.
+          properties:
+            scanned: { type: integer }
+            critical: { type: integer }
+            high: { type: integer }
+            medium: { type: integer }
+            low: { type: integer }
+            unknown: { type: integer }
+        high_severity:
+          type: array
+          items:
+            $ref: '#/components/schemas/Finding'
         recent_activity:
           type: array
           items:
-            $ref: '#/components/schemas/AuditEvent'
+            type: object
+            properties:
+              id: { type: integer, format: int64 }
+              action: { type: string }
+              target_id: { type: string }
+              created_at: { type: string }
 
     # -- Git --
     GitTreeEntry:
@@ -3247,6 +3273,43 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DashboardResponse'
+        default:
+          $ref: '#/components/responses/ValidationError'
+
+  /dashboard/findings:
+    get:
+      operationId: listDashboardFindings
+      tags: [dashboard]
+      summary: List the latest successful scan findings for visible artifacts, highest severity first.
+      parameters:
+        - name: q
+          in: query
+          description: Literal match on advisory, package, project, repository or artifact.
+          schema: { type: string }
+        - name: severity
+          in: query
+          schema: { type: string, enum: [critical, high, medium, low, unknown] }
+        - name: fix
+          in: query
+          description: Set to 1 to require a known fixed version.
+          schema: { type: integer, enum: [0, 1], default: 0 }
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0, default: 0 }
+      responses:
+        "200":
+          description: Up to 50 individual findings.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, has_more]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Finding'
+                  has_more: { type: boolean }
         default:
           $ref: '#/components/responses/ValidationError'
 

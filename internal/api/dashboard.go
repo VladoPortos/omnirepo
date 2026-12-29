@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"runtime"
+	"sort"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -20,6 +21,7 @@ import (
 func (d Deps) mountDashboard(r chi.Router) {
 	r.Get("/dashboard", d.handleDashboard)
 	r.Get("/dashboard/storage", d.handleStorageDetail)
+	r.Get("/dashboard/findings", d.handleFindings)
 }
 
 // repoSizeExpr is a SQL scalar subquery that computes the live storage used
@@ -106,22 +108,8 @@ type dashboardResponse struct {
 	RecentActivity    []activityRow `json:"recent_activity"`
 }
 
-type vulnRow struct {
-	CVEID    string `json:"cve_id"`
-	Severity string `json:"severity"`
-	Package  string `json:"package"`
-	Project  string `json:"project"`
-	Repo     string `json:"repo"`
-	RepoType string `json:"repo_type"`
-	// Occurrences is how many vulnerability rows (i.e. how many scanned
-	// artifacts in this repo) share this CVE+package+severity tuple. The
-	// UI renders it as a "× N" badge so the list stops being dominated by
-	// ~20 identical rows when a popular CVE hits every mirrored version of
-	// a single package.
-	Occurrences int64 `json:"occurrences"`
-}
-
 type scanFindings struct {
+	Scanned  int64 `json:"scanned"`
 	Critical int64 `json:"critical"`
 	High     int64 `json:"high"`
 	Medium   int64 `json:"medium"`
@@ -145,26 +133,16 @@ func (d Deps) handleDashboard(w http.ResponseWriter, r *http.Request) {
 
 	// Super-admins see global stats; regular users see only stats from
 	// projects they are members of.
-	var scopeClause string
-	var scopeArgs []any
-
-	// visibleProjectIDs handles super-admins,
-	// user actors, AND project-scoped API keys uniformly.
-	if ids := visibleProjectIDs(r.Context(), d.Members, actor); ids != nil {
-		if len(ids) == 0 {
-			// No visible projects: return zeros.
-			writeJSON(w, http.StatusOK, dashboardResponse{
-				RecentActivity: make([]activityRow, 0),
-			})
-			return
-		}
-		placeholders := make([]string, len(ids))
-		for i, id := range ids {
-			placeholders[i] = "?"
-			scopeArgs = append(scopeArgs, id)
-		}
-		scopeClause = " AND project_id IN (" + strings.Join(placeholders, ",") + ")"
+	ids := visibleProjectIDs(r.Context(), d.Members, actor)
+	if ids != nil && len(ids) == 0 {
+		writeJSON(w, http.StatusOK, dashboardResponse{
+			HighSeverity:   []vulnRow{},
+			RecentActivity: []activityRow{},
+		})
+		return
 	}
+
+	scopeClause, scopeArgs := dashboardScope(ids)
 
 	// Log DB errors instead of silently swallowing. COALESCE still
 	// guarantees zero on missing rows, but a driver/connection failure now
@@ -226,26 +204,12 @@ func (d Deps) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		"storage_used_s3")
 	storageUsed += s3Used
 
-	// Scan findings: count all severity levels.
-	var critical, high, medium, low, unknown int64
-	vulnArgs := make([]any, len(scopeArgs))
-	copy(vulnArgs, scopeArgs)
-	// Same join shape for both branches so the global case also filters
-	// soft-deleted projects/repos. The scopeClause is empty for super-admin,
-	// so strings.Replace is a no-op there.
-	logDashErr(d.DB.Reader.QueryRowContext(r.Context(), `
-		SELECT
-			COALESCE(SUM(CASE WHEN v.severity='CRITICAL' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN v.severity='HIGH' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN v.severity='MEDIUM' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN v.severity='LOW' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN v.severity NOT IN ('CRITICAL','HIGH','MEDIUM','LOW') THEN 1 ELSE 0 END), 0)
-		FROM vulnerabilities v
-		JOIN scans s ON s.id = v.scan_id
-		JOIN repos r ON r.id = s.repo_id
-		JOIN projects p ON p.id = r.project_id
-		WHERE r.deleted_at IS NULL AND p.deleted_at IS NULL`+strings.Replace(scopeClause, "project_id", "r.project_id", 1),
-		vulnArgs...).Scan(&critical, &high, &medium, &low, &unknown), "scan_findings")
+	findings, highSev, err := d.dashboardFindings(r.Context(), scopeClause, scopeArgs)
+	if err != nil {
+		logDashErr(err, "scan_findings")
+		writeJSONError(w, r, http.StatusInternalServerError, ErrInternal, "")
+		return
+	}
 
 	// Project count. Exclude soft-deleted projects so the dashboard tile
 	// matches /api/v1/projects list semantics.
@@ -263,52 +227,6 @@ func (d Deps) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		logDashErr(d.DB.Reader.QueryRowContext(r.Context(),
 			`SELECT COUNT(*) FROM projects WHERE deleted_at IS NULL AND id IN (`+strings.Join(ph, ",")+`)`, projArgs...).Scan(&projectCount),
 			"project_count_scoped")
-	}
-
-	// High-severity findings: top 20 distinct CRITICAL/HIGH
-	// (CVE, package, repo) groups with an occurrence count so a CVE that
-	// hits every mirrored version of a popular package collapses to one
-	// row with "× N". scopeClause is empty for super-admin, so the
-	// strings.Replace below no-ops there.
-	//
-	// Severity is NOT part of the group key — if different scans classify
-	// the same artifact at different severities, we collapse them and
-	// report the worst (CRITICAL > HIGH). Keeping severity in the group
-	// key would leave two rows for the same CVE+package+repo, re-
-	// introducing the duplication this was meant to fix.
-	highSev := make([]vulnRow, 0)
-	{
-		hsArgs := make([]any, len(scopeArgs))
-		copy(hsArgs, scopeArgs)
-		hsSQL := `
-			SELECT v.cve_id,
-			       CASE WHEN SUM(CASE WHEN v.severity='CRITICAL' THEN 1 ELSE 0 END) > 0
-			            THEN 'CRITICAL' ELSE 'HIGH' END AS severity,
-			       v.package_name, p.name, r.name, r.type,
-			       COUNT(v.id) AS occurrences
-			FROM vulnerabilities v
-			JOIN scans s ON s.id = v.scan_id
-			JOIN repos r ON r.id = s.repo_id
-			JOIN projects p ON p.id = r.project_id
-			WHERE v.severity IN ('CRITICAL','HIGH')
-			  AND r.deleted_at IS NULL
-			  AND p.deleted_at IS NULL` + strings.Replace(scopeClause, "project_id", "r.project_id", 1) + `
-			GROUP BY v.cve_id, v.package_name, r.id
-			ORDER BY CASE severity WHEN 'CRITICAL' THEN 0 ELSE 1 END,
-			         occurrences DESC,
-			         MAX(v.id) DESC
-			LIMIT 20`
-		if hsRowsQ, err := d.DB.Reader.QueryContext(r.Context(), hsSQL, hsArgs...); err == nil {
-			defer func() { _ = hsRowsQ.Close() }()
-			for hsRowsQ.Next() {
-				var v vulnRow
-				if err := hsRowsQ.Scan(&v.CVEID, &v.Severity, &v.Package,
-					&v.Project, &v.Repo, &v.RepoType, &v.Occurrences); err != nil {
-					break
-				}
-				highSev = append(highSev, v)
-			}
-		}
 	}
 
 	// Recent activity: last 20 audit events.
@@ -373,7 +291,7 @@ func (d Deps) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		ProjectCount:      projectCount,
 		RepoCount:         repoCount,
 		UserCount:         userCount,
-		ScanFindings:      scanFindings{Critical: critical, High: high, Medium: medium, Low: low, Unknown: unknown},
+		ScanFindings:      findings,
 		HighSeverity:      highSev,
 		RecentActivity:    activity,
 	})
@@ -400,22 +318,13 @@ func (d Deps) handleStorageDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var scopeClause string
-	var scopeArgs []any
-
-	if !actor.IsSuperAdmin {
-		ids, _ := d.Members.ListProjectIDsForUser(r.Context(), actor.ID)
-		if len(ids) == 0 {
-			writeJSON(w, http.StatusOK, storageDetailResponse{Repos: make([]storageRepoRow, 0)})
-			return
-		}
-		placeholders := make([]string, len(ids))
-		for i, id := range ids {
-			placeholders[i] = "?"
-			scopeArgs = append(scopeArgs, id)
-		}
-		scopeClause = " AND r.project_id IN (" + strings.Join(placeholders, ",") + ")"
+	ids := visibleProjectIDs(r.Context(), d.Members, actor)
+	if ids != nil && len(ids) == 0 {
+		writeJSON(w, http.StatusOK, storageDetailResponse{Repos: []storageRepoRow{}})
+		return
 	}
+	scopeClause, scopeArgs := dashboardScope(ids)
+	scopeClause = strings.Replace(scopeClause, "project_id", "r.project_id", 1)
 
 	// Used bytes — live computed. Also adds S3 bucket contents which
 	// are project-scoped, not repo-scoped, and therefore outside repoSizeExpr.
@@ -510,6 +419,7 @@ func (d Deps) handleStorageDetail(w http.ResponseWriter, r *http.Request) {
 		_ = bktRows.Err()
 	}
 
+	sort.SliceStable(repos, func(i, j int) bool { return repos[i].SizeBytes > repos[j].SizeBytes })
 	writeJSON(w, http.StatusOK, storageDetailResponse{
 		TotalBytes: totalBytes,
 		UsedBytes:  usedBytes,

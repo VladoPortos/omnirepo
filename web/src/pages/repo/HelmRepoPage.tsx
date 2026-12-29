@@ -24,14 +24,14 @@ import {
 } from '@/components/ui/dialog';
 import { ErrorEnvelopeRenderer } from '@/components/common/ErrorEnvelope';
 import { InlineSearch } from '@/components/common/InlineSearch';
-import { Dropzone } from '@/components/common/Dropzone';
+import { PackagePublishGuide } from '@/components/common/PackagePublishGuide';
 import { EmptyState } from '@/components/common/EmptyState';
 import { SnippetList } from '@/components/common/SnippetList';
 import { SeverityStrip } from '@/components/common/ArtifactDetail';
+import { RepoContentList } from '@/components/common/RepoContentList';
 import { RepoPageLayout } from './RepoPageLayout';
 import { formatBytes, formatDate } from '@/lib/format';
-import { api } from '@/api/client';
-import { useRepoContent } from '@/api/queries';
+import { useRepoContentLoadMore } from '@/api/queries';
 import { useRoleFor } from '@/hooks/useAuth';
 import { SyncNowButton } from '@/components/SyncNowButton';
 import { formatFilterSummary } from '@/lib/filter-summary';
@@ -82,13 +82,11 @@ export function HelmRepoPage({ repo }: HelmRepoPageProps) {
   const [deleteError, setDeleteError] = useState<ApiErrorEnvelope | null>(null);
   const deleteChartMut = useDeleteHelmChart(projectName ?? '', repo.name);
 
-  // Role-aware upload permission gate.
-  const myRole = useRoleFor(projectName ?? '');
-  const isMaintainer = myRole === 'maintainer';
-  const canUpload = isMaintainer;
+  const isMaintainer = useRoleFor(projectName ?? '') === 'maintainer';
   const hostname = window.location.host;
 
-  const { data: contentRows } = useRepoContent(projectName ?? '', 'helm', repo.name);
+  const content = useRepoContentLoadMore(projectName ?? '', 'helm', repo.name);
+  const contentRows = content.items;
   // Per-row rescan: for grouped rows we rescan the latest version, which is
   // what the row's badge summarizes anyway.
   const rescanRow = useRescanArtifact(projectName ?? '', 'helm', repo.name);
@@ -113,7 +111,7 @@ export function HelmRepoPage({ repo }: HelmRepoPageProps) {
   };
   const chartVersions: HelmChartVersion[] = useMemo(
     () =>
-      (contentRows ?? []).map((row) => {
+      contentRows.map((row) => {
         const e = (row.extra ?? {}) as Record<string, unknown>;
         return {
           id: row.id ?? 0,
@@ -219,7 +217,9 @@ export function HelmRepoPage({ repo }: HelmRepoPageProps) {
       name: 'Scan Status',
       render: (row) => <ContentScanBadge severity={row.scan_severity} />,
     },
-    {
+  ];
+  if (isMaintainer) {
+    columns.push({
       id: 'scan_action',
       name: '',
       className: 'w-28 text-right',
@@ -230,7 +230,7 @@ export function HelmRepoPage({ repo }: HelmRepoPageProps) {
           <Button
             variant="outline"
             size="sm"
-            title="Rescan latest version only (expand to rescan specific versions)"
+            title="Rescan the latest loaded version. Expand to rescan a specific version."
             onClick={() => handleRescanRow(latest.id)}
             disabled={busy || !latest.id}
           >
@@ -243,22 +243,14 @@ export function HelmRepoPage({ repo }: HelmRepoPageProps) {
           </Button>
         );
       },
-    },
-  ];
-
-  const handleUpload = async (file: File, onProgress: (pct: number) => void) => {
-    await api.upload(
-      `/projects/${encodeURIComponent(projectName ?? '')}/repos/helm/${encodeURIComponent(repo.name)}/artifacts`,
-      file,
-      onProgress,
-    );
-  };
+    });
+  }
 
   return (
     <RepoPageLayout repo={repo}>
       <div className="space-y-4">
         {/* Mirror Sync Now affordance. */}
-        {repo.is_mirror && (
+        {isMaintainer && repo.is_mirror && (
           <SyncNowButton
             projectName={projectName ?? ''}
             repoType="helm"
@@ -268,9 +260,8 @@ export function HelmRepoPage({ repo }: HelmRepoPageProps) {
           />
         )}
 
-        {/* Upload dropzone — hidden on mirror repos. */}
-        {!repo.is_mirror && (
-          <Dropzone onUpload={handleUpload} accept=".tgz,.tar.gz" />
+        {isMaintainer && !repo.is_mirror && !content.isLoading && (
+          <PackagePublishGuide projectName={projectName ?? ''} repoName={repo.name} type="helm" defaultOpen={contentRows.length === 0} />
         )}
 
         {/* Filter */}
@@ -281,173 +272,174 @@ export function HelmRepoPage({ repo }: HelmRepoPageProps) {
           className="max-w-sm"
         />
 
-        {/* Grouped table — empty state when no artifacts yet */}
-        {chartVersions.length === 0 ? (
-          canUpload ? (
-            <EmptyState
-              icon={Terminal}
-              title={
-                repo.is_mirror ? 'Mirror not yet synced' : 'No artifacts yet'
-              }
-              // On a mirror repo the snippet below is pull-only (helm add
-              // repo, helm install). "Upload your first artifact using the
-              // snippet below" is misleading because uploads 403 on mirror
-              // repos. Mirror the same fix applied to the RPM/APT pages.
-              description={
-                repo.is_mirror
-                  ? 'Click Sync now to pull from upstream, then use the snippet below to install from this mirror.'
-                  : 'Upload your first artifact using the snippet below.'
-              }
-            >
-              <SnippetList
-                repoType="helm"
-                projectName={projectName ?? ''}
-                repoName={repo.name}
-                hostname={hostname}
-                className="w-full max-w-2xl"
+        <RepoContentList content={content} unit="chart versions">
+          {chartVersions.length === 0 ? (
+            isMaintainer ? (
+              <EmptyState
+                icon={Terminal}
+                title={
+                  repo.is_mirror ? 'Mirror not yet synced' : 'No artifacts yet'
+                }
+                description={
+                  repo.is_mirror
+                    ? 'Click Sync now to pull from upstream, then use the snippet below to install from this mirror.'
+                    : 'Use the publish instructions above to add your first artifact.'
+                }
+              >
+                <SnippetList
+                  repoType="helm"
+                  projectName={projectName ?? ''}
+                  repoName={repo.name}
+                  hostname={hostname}
+                  hidePush
+                  className="w-full max-w-2xl"
+                />
+              </EmptyState>
+            ) : (
+              <EmptyState
+                icon={Terminal}
+                title="No artifacts yet"
+                description={
+                  repo.is_mirror
+                    ? 'Ask a maintainer to sync this mirror from upstream.'
+                    : 'Ask a maintainer to upload an artifact.'
+                }
               />
-            </EmptyState>
+            )
           ) : (
-            <EmptyState
-              icon={Terminal}
-              title="No artifacts yet"
-              description={
-                repo.is_mirror
-                  ? 'Ask a maintainer to sync this mirror from upstream.'
-                  : 'Ask a maintainer to upload an artifact.'
-              }
-            />
-          )
-        ) : (
-          <DataTable
-            columns={columns}
-            data={filtered}
-            sort={sort}
-            onSort={(col, dir) => setSort({ column: col, direction: dir })}
-            stickyFirstColumn
-            isRowExpanded={(row) => expandedChart === row.chart_name}
-            renderExpanded={(row) => (
-              <div className="space-y-3">
-                <div>
-                  <h4 className="font-semibold leading-tight">
-                    {row.chart_name}
-                  </h4>
-                  <p className="text-xs text-muted-foreground">
-                    {row.version_count} version
-                    {row.version_count === 1 ? '' : 's'} · latest{' '}
-                    {row.latest_version}
-                    {row.latest_app_version
-                      ? ` (app ${row.latest_app_version})`
-                      : ''}
-                    {row.description ? ` — ${row.description}` : ''}
-                  </p>
-                </div>
-                <div className="space-y-1">
-                  {row.versions.map((v) => (
-                    <div
-                      key={v.id}
-                      className="flex items-center justify-between rounded-md border bg-background px-3 py-1.5 text-xs"
-                    >
-                      <div className="flex items-center gap-2">
-                        <a
-                          className="font-mono font-medium text-primary hover:underline"
-                          href={`/${encodeURIComponent(projectName ?? '')}/helm/${encodeURIComponent(repo.name)}/${encodeURIComponent(v.filename)}`}
-                        >
-                          {v.version}
-                        </a>
-                        {v.app_version && (
-                          <span className="text-muted-foreground">
-                            app: {v.app_version}
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-3">
-                        <span className="text-muted-foreground">
-                          {formatBytes(v.size)}
-                        </span>
-                        <span className="text-muted-foreground">
-                          {formatDate(v.uploaded_at)}
-                        </span>
-                        <ContentScanBadge severity={v.scan_severity} />
-                        {v.latest_scan_id && v.scan_status === 'done' && (
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            nativeButton={false}
-                            render={
-                              <Link
-                                to={`/projects/${encodeURIComponent(projectName ?? '')}/${encodeURIComponent(repo.type)}/${encodeURIComponent(repo.name)}/scans/${v.latest_scan_id}`}
-                              />
-                            }
+            <DataTable
+              columns={columns}
+              data={filtered}
+              emptyMessage="No loaded chart versions match the filter."
+              sort={sort}
+              onSort={(col, dir) => setSort({ column: col, direction: dir })}
+              stickyFirstColumn
+              isRowExpanded={(row) => expandedChart === row.chart_name}
+              renderExpanded={(row) => (
+                <div className="space-y-3">
+                  <div>
+                    <h4 className="font-semibold leading-tight">
+                      {row.chart_name}
+                    </h4>
+                    <p className="text-xs text-muted-foreground">
+                      {row.version_count} version
+                      {row.version_count === 1 ? '' : 's'} · latest loaded{' '}
+                      {row.latest_version}
+                      {row.latest_app_version
+                        ? ` (app ${row.latest_app_version})`
+                        : ''}
+                      {row.description ? ` — ${row.description}` : ''}
+                    </p>
+                  </div>
+                  <div className="space-y-1">
+                    {row.versions.map((v) => (
+                      <div
+                        key={v.id}
+                        className="flex items-center justify-between rounded-md border bg-background px-3 py-1.5 text-xs"
+                      >
+                        <div className="flex items-center gap-2">
+                          <a
+                            className="font-mono font-medium text-primary hover:underline"
+                            href={`/${encodeURIComponent(projectName ?? '')}/helm/${encodeURIComponent(repo.name)}/charts/${encodeURIComponent(v.filename)}`}
                           >
-                            <ShieldAlert className="mr-1.5 size-3.5" />
-                            Scan report
-                          </Button>
-                        )}
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          title="Queue a fresh Trivy scan for this version"
-                          onClick={() => handleRescanRow(v.id)}
-                          disabled={
-                            !v.id ||
-                            rescanningID === v.id ||
-                            v.scan_severity === 'scanning'
-                          }
-                        >
-                          {rescanningID === v.id ? (
-                            <Loader2 className="mr-1.5 size-3.5 animate-spin" />
-                          ) : (
-                            <RefreshCw className="mr-1.5 size-3.5" />
+                            {v.version}
+                          </a>
+                          {v.app_version && (
+                            <span className="text-muted-foreground">
+                              app: {v.app_version}
+                            </span>
                           )}
-                          {rescanningID === v.id ? 'Rescanning…' : 'Rescan'}
-                        </Button>
-                        {canUpload && (
-                          <button
-                            type="button"
-                            className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                            title="Delete chart version"
-                            onClick={() => {
-                              setDeleteError(null);
-                              setChartPendingDelete(v);
-                            }}
-                            disabled={
-                              deleteChartMut.isPending &&
-                              chartPendingDelete?.id === v.id
-                            }
-                          >
-                            <Trash2 className="size-3.5" />
-                          </button>
-                        )}
+                        </div>
+                        <div className="flex items-center gap-3">
+                          <span className="text-muted-foreground">
+                            {formatBytes(v.size)}
+                          </span>
+                          <span className="text-muted-foreground">
+                            {formatDate(v.uploaded_at)}
+                          </span>
+                          <ContentScanBadge severity={v.scan_severity} />
+                          {v.latest_scan_id && v.scan_status === 'done' && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              nativeButton={false}
+                              render={
+                                <Link
+                                  to={`/projects/${encodeURIComponent(projectName ?? '')}/${encodeURIComponent(repo.type)}/${encodeURIComponent(repo.name)}/scans/${v.latest_scan_id}`}
+                                />
+                              }
+                            >
+                              <ShieldAlert className="mr-1.5 size-3.5" />
+                              Scan report
+                            </Button>
+                          )}
+                          {isMaintainer && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              title="Queue a fresh Trivy scan for this version"
+                              onClick={() => handleRescanRow(v.id)}
+                              disabled={
+                                !v.id ||
+                                rescanningID === v.id ||
+                                v.scan_severity === 'scanning'
+                              }
+                            >
+                              {rescanningID === v.id ? (
+                                <Loader2 className="mr-1.5 size-3.5 animate-spin" />
+                              ) : (
+                                <RefreshCw className="mr-1.5 size-3.5" />
+                              )}
+                              {rescanningID === v.id ? 'Rescanning…' : 'Rescan'}
+                            </Button>
+                          )}
+                          {isMaintainer && (
+                            <button
+                              type="button"
+                              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                              title="Delete chart version"
+                              onClick={() => {
+                                setDeleteError(null);
+                                setChartPendingDelete(v);
+                              }}
+                              disabled={
+                                deleteChartMut.isPending &&
+                                chartPendingDelete?.id === v.id
+                              }
+                            >
+                              <Trash2 className="size-3.5" />
+                            </button>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    ))}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <SeverityStrip
+                      status={row.scan_status}
+                      counts={row.severity_counts}
+                    />
+                    {row.latest_scan_id && row.scan_status === 'done' && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        nativeButton={false}
+                        render={
+                          <Link
+                            to={`/projects/${encodeURIComponent(projectName ?? '')}/${encodeURIComponent(repo.type)}/${encodeURIComponent(repo.name)}/scans/${row.latest_scan_id}`}
+                          />
+                        }
+                      >
+                        <ShieldAlert className="mr-1.5 size-3.5" />
+                        View latest scan report
+                      </Button>
+                    )}
+                  </div>
                 </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <SeverityStrip
-                    status={row.scan_status}
-                    counts={row.severity_counts}
-                  />
-                  {row.latest_scan_id && row.scan_status === 'done' && (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      nativeButton={false}
-                      render={
-                        <Link
-                          to={`/projects/${encodeURIComponent(projectName ?? '')}/${encodeURIComponent(repo.type)}/${encodeURIComponent(repo.name)}/scans/${row.latest_scan_id}`}
-                        />
-                      }
-                    >
-                      <ShieldAlert className="mr-1.5 size-3.5" />
-                      View latest scan report
-                    </Button>
-                  )}
-                </div>
-              </div>
-            )}
-          />
-        )}
+              )}
+            />
+          )}
+        </RepoContentList>
       </div>
 
       {/* Delete-chart confirm (wired to

@@ -6,11 +6,10 @@
 
 import { useState, useMemo } from 'react';
 import { useParams } from 'react-router-dom';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { ExternalLink, Terminal, ShieldAlert, RefreshCw, Loader2 } from 'lucide-react';
+import { FirstScan } from '@/components/common/FirstScan';
+import { Terminal, RefreshCw, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
 import {
@@ -24,7 +23,7 @@ import {
 import { DataTable, type ColumnDef, type SortState } from '@/components/common/DataTable';
 import { ContentScanBadge } from '@/components/common/ContentScanBadge';
 import { InlineSearch } from '@/components/common/InlineSearch';
-import { Dropzone } from '@/components/common/Dropzone';
+import { PackagePublishGuide } from '@/components/common/PackagePublishGuide';
 import { FilterChips } from '@/components/common/FilterChips';
 import { EmptyState } from '@/components/common/EmptyState';
 import { SnippetList } from '@/components/common/SnippetList';
@@ -32,12 +31,12 @@ import {
   ArtifactDetail,
   ArtifactDigest,
 } from '@/components/common/ArtifactDetail';
+import { RepoContentList } from '@/components/common/RepoContentList';
 import { RepoPageLayout } from './RepoPageLayout';
 import { formatBytes, formatDate } from '@/lib/format';
-import { api, envelopeFromError, type ApiErrorEnvelope, ApiError } from '@/api/client';
+import { envelopeFromError, type ApiErrorEnvelope, ApiError } from '@/api/client';
 import {
-  useRepoContent,
-  useRepoScans,
+  useRepoContentLoadMore,
   useRescanArtifact,
   useDeleteDebPackage,
 } from '@/api/queries';
@@ -78,25 +77,17 @@ export function AptRepoPage({ repo }: AptRepoPageProps) {
   const [sort, setSort] = useState<SortState>({ column: 'name', direction: 'asc' });
   const [suiteFilter, setSuiteFilter] = useState<string[]>([]);
   const [componentFilter, setComponentFilter] = useState<string[]>([]);
-  const [syncOpen, setSyncOpen] = useState(false);
   const [expandedID, setExpandedID] = useState<number | null>(null);
   // Row-delete confirm state.
   const [pkgPendingDelete, setPkgPendingDelete] = useState<DebPackage | null>(null);
   const [deleteError, setDeleteError] = useState<ApiErrorEnvelope | null>(null);
   const deletePkgMut = useDeleteDebPackage(projectName ?? '', repo.name);
 
-  // Role-aware upload/scan permission gates.
-  const myRole = useRoleFor(projectName ?? '');
-  const isMaintainer = myRole === 'maintainer';
-  const canUpload = isMaintainer;
-  const canScan = isMaintainer;
+  const isMaintainer = useRoleFor(projectName ?? '') === 'maintainer';
   const hostname = window.location.host;
 
-  const { data: contentRows } = useRepoContent(projectName ?? '', 'deb', repo.name);
-  const { data: scansData } = useRepoScans(projectName ?? '', 'deb', repo.name);
-  const scansCount = scansData?.length ?? 0;
-  const [rescanError, setRescanError] = useState<ApiErrorEnvelope | null>(null);
-  const qc = useQueryClient();
+  const content = useRepoContentLoadMore(projectName ?? '', 'deb', repo.name);
+  const contentRows = content.items;
   const rescanRow = useRescanArtifact(projectName ?? '', 'deb', repo.name);
   const [rescanningID, setRescanningID] = useState<number | null>(null);
   const handleRescanRow = async (id: number) => {
@@ -117,29 +108,9 @@ export function AptRepoPage({ repo }: AptRepoPageProps) {
       setRescanningID(null);
     }
   };
-  const rescanMutation = useMutation({
-    mutationFn: async () => {
-      if (!contentRows || contentRows.length === 0) {
-        throw new Error('no artifacts to scan');
-      }
-      const first = contentRows[0];
-      return api.post<void>(
-        `/projects/${encodeURIComponent(projectName ?? '')}/repos/deb/${encodeURIComponent(repo.name)}/artifacts/${first.id}/rescan`,
-        {},
-      );
-    },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['repo-scans', projectName ?? '', 'deb', repo.name] });
-      toast.success('Scan queued. Results will appear shortly.');
-      setRescanError(null);
-    },
-    onError: (err) => {
-      setRescanError(envelopeFromError(err, 'Failed to start scan.'));
-    },
-  });
   const packages: DebPackage[] = useMemo(
     () =>
-      (contentRows ?? []).map((row) => {
+      contentRows.map((row) => {
         const e = (row.extra ?? {}) as Record<string, unknown>;
         const counts = (e.severity_counts ?? {}) as Record<string, number>;
         return {
@@ -224,7 +195,9 @@ export function AptRepoPage({ repo }: AptRepoPageProps) {
       name: 'Scan Status',
       render: (row) => <ContentScanBadge severity={row.scan_severity} />,
     },
-    {
+  ];
+  if (isMaintainer) {
+    columns.push({
       id: 'scan_action',
       name: '',
       className: 'w-28 text-right',
@@ -247,23 +220,15 @@ export function AptRepoPage({ repo }: AptRepoPageProps) {
           </Button>
         );
       },
-    },
-  ];
-
-  const handleUpload = async (file: File, onProgress: (pct: number) => void) => {
-    await api.upload(
-      `/projects/${encodeURIComponent(projectName ?? '')}/repos/deb/${encodeURIComponent(repo.name)}/artifacts`,
-      file,
-      onProgress,
-    );
-  };
+    });
+  }
 
   return (
     <RepoPageLayout repo={repo}>
       <div className="space-y-4">
         {/* Mirror Sync Now affordance — visible only on is_mirror=true repos,
             reads upstream config from the repo row. */}
-        {repo.is_mirror && (
+        {isMaintainer && repo.is_mirror && (
           <SyncNowButton
             projectName={projectName ?? ''}
             repoType="deb"
@@ -273,23 +238,8 @@ export function AptRepoPage({ repo }: AptRepoPageProps) {
           />
         )}
 
-        {/* Actions */}
-        {!repo.is_mirror && (
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setSyncOpen(true)}
-            >
-              <ExternalLink className="mr-1.5 size-4" />
-              Sync from URL
-            </Button>
-          </div>
-        )}
-
-        {/* Upload dropzone — hidden on mirror repos (uploads are 403'd). */}
-        {!repo.is_mirror && (
-          <Dropzone onUpload={handleUpload} accept=".deb" />
+        {isMaintainer && !repo.is_mirror && !content.isLoading && (
+          <PackagePublishGuide projectName={projectName ?? ''} repoName={repo.name} type="deb" defaultOpen={contentRows.length === 0} />
         )}
 
         {/* Suite/Component filters */}
@@ -324,169 +274,118 @@ export function AptRepoPage({ repo }: AptRepoPageProps) {
           className="max-w-sm"
         />
 
-        {/* Repo has artifacts but no scan results yet */}
-        {packages.length > 0 && scansCount === 0 && (
-          <>
-            <EmptyState
-              icon={ShieldAlert}
-              title="No scan results yet"
-              description="Run a scan to see vulnerability findings for this repository."
-              primaryCTA={{
-                label: 'Run first scan',
-                onClick: () => rescanMutation.mutate(),
-                disabled: !canScan || rescanMutation.isPending,
-                disabledHint: 'Maintainer role required',
-              }}
-            />
-            {rescanError && (
-              <ErrorEnvelopeRenderer envelope={rescanError} mode="inline" />
-            )}
-          </>
-        )}
+        {contentRows.length > 0 && <FirstScan projectName={projectName ?? ''} repo={repo} />}
 
-        {/* Package table — empty state when no artifacts yet */}
-        {packages.length === 0 ? (
-          canUpload ? (
-            <EmptyState
-              icon={Terminal}
-              title={
-                repo.is_mirror ? 'Mirror not yet synced' : 'No artifacts yet'
-              }
-              // The mirror empty state must not claim "Upload your first
-              // artifact using the snippet below" because uploads to mirrors
-              // return 403 repo_is_mirror. The signing-key + apt-source
-              // snippets are read-only; retarget the description so the two
-              // halves agree.
-              description={
-                repo.is_mirror
-                  ? 'Click Sync now to pull from upstream, then use the snippet below to install from this mirror.'
-                  : 'Upload your first artifact using the snippet below.'
-              }
-            >
-              <SnippetList
-                repoType="deb"
-                projectName={projectName ?? ''}
-                repoName={repo.name}
-                hostname={hostname}
-                className="w-full max-w-2xl"
+        <RepoContentList content={content} unit="packages">
+          {packages.length === 0 ? (
+            isMaintainer ? (
+              <EmptyState
+                icon={Terminal}
+                title={
+                  repo.is_mirror ? 'Mirror not yet synced' : 'No artifacts yet'
+                }
+                description={
+                  repo.is_mirror
+                    ? 'Click Sync now to pull from upstream, then use the snippet below to install from this mirror.'
+                    : 'Use the publish instructions above to add your first artifact.'
+                }
+              >
+                <SnippetList
+                  repoType="deb"
+                  projectName={projectName ?? ''}
+                  repoName={repo.name}
+                  hostname={hostname}
+                  hidePush
+                  className="w-full max-w-2xl"
+                />
+              </EmptyState>
+            ) : (
+              <EmptyState
+                icon={Terminal}
+                title="No artifacts yet"
+                description={
+                  repo.is_mirror
+                    ? 'Ask a maintainer to sync this mirror from upstream.'
+                    : 'Ask a maintainer to upload an artifact.'
+                }
               />
-            </EmptyState>
+            )
           ) : (
-            <EmptyState
-              icon={Terminal}
-              title="No artifacts yet"
-              description={
-                repo.is_mirror
-                  ? 'Ask a maintainer to sync this mirror from upstream.'
-                  : 'Ask a maintainer to upload an artifact.'
-              }
+            <DataTable
+              columns={columns}
+              data={filtered}
+              emptyMessage="No loaded packages match the filter."
+              sort={sort}
+              onSort={(col, dir) => setSort({ column: col, direction: dir })}
+              stickyFirstColumn
+              isRowExpanded={(row) => expandedID === row.id}
+              renderExpanded={(row) => (
+                <ArtifactDetail
+                  title={`${row.name} ${row.version} (${row.arch})`}
+                  subtitle={row.suite ? `${row.suite}/${row.component}` : undefined}
+                  sizeBytes={row.size}
+                  uploadedAt={row.uploaded_at}
+                  fields={[
+                    { label: 'Filename', value: row.filename },
+                    { label: 'Pool path', value: row.storage_pool_path },
+                    { label: 'Arch', value: row.arch },
+                    ...(row.section
+                      ? [{ label: 'Section', value: row.section }]
+                      : []),
+                    ...(row.maintainer
+                      ? [{ label: 'Maintainer', value: row.maintainer }]
+                      : []),
+                    ...(row.depends
+                      ? [
+                          {
+                            label: 'Depends',
+                            value: (
+                              <span className="font-mono text-xs">
+                                {row.depends}
+                              </span>
+                            ),
+                          },
+                        ]
+                      : []),
+                    {
+                      label: 'Digest',
+                      value: <ArtifactDigest value={row.digest} />,
+                    },
+                  ]}
+                  severity={{
+                    status: row.scan_status,
+                    counts: row.severity_counts,
+                  }}
+                  scanReportURL={
+                    row.latest_scan_id
+                      ? `/projects/${encodeURIComponent(projectName ?? '')}/${encodeURIComponent(repo.type)}/${encodeURIComponent(repo.name)}/scans/${row.latest_scan_id}`
+                      : undefined
+                  }
+                  downloadURL={
+                    row.storage_pool_path
+                      ? `/${encodeURIComponent(projectName ?? '')}/deb/${encodeURIComponent(repo.name)}/${row.storage_pool_path}`
+                      : undefined
+                  }
+                  downloadLabel="Download .deb"
+                  onDelete={
+                    isMaintainer && row.storage_pool_path
+                      ? () => {
+                          setDeleteError(null);
+                          setPkgPendingDelete(row);
+                        }
+                      : undefined
+                  }
+                  deleteLabel="Delete .deb"
+                  deletePending={
+                    deletePkgMut.isPending &&
+                    pkgPendingDelete?.id === row.id
+                  }
+                />
+              )}
             />
-          )
-        ) : (
-          <DataTable
-            columns={columns}
-            data={filtered}
-            sort={sort}
-            onSort={(col, dir) => setSort({ column: col, direction: dir })}
-            stickyFirstColumn
-            isRowExpanded={(row) => expandedID === row.id}
-            renderExpanded={(row) => (
-              <ArtifactDetail
-                title={`${row.name} ${row.version} (${row.arch})`}
-                subtitle={row.suite ? `${row.suite}/${row.component}` : undefined}
-                sizeBytes={row.size}
-                uploadedAt={row.uploaded_at}
-                fields={[
-                  { label: 'Filename', value: row.filename },
-                  { label: 'Pool path', value: row.storage_pool_path },
-                  { label: 'Arch', value: row.arch },
-                  ...(row.section
-                    ? [{ label: 'Section', value: row.section }]
-                    : []),
-                  ...(row.maintainer
-                    ? [{ label: 'Maintainer', value: row.maintainer }]
-                    : []),
-                  ...(row.depends
-                    ? [
-                        {
-                          label: 'Depends',
-                          value: (
-                            <span className="font-mono text-xs">
-                              {row.depends}
-                            </span>
-                          ),
-                        },
-                      ]
-                    : []),
-                  {
-                    label: 'Digest',
-                    value: <ArtifactDigest value={row.digest} />,
-                  },
-                ]}
-                severity={{
-                  status: row.scan_status,
-                  counts: row.severity_counts,
-                }}
-                scanReportURL={
-                  row.latest_scan_id
-                    ? `/projects/${encodeURIComponent(projectName ?? '')}/${encodeURIComponent(repo.type)}/${encodeURIComponent(repo.name)}/scans/${row.latest_scan_id}`
-                    : undefined
-                }
-                downloadURL={
-                  row.storage_pool_path
-                    ? `/${encodeURIComponent(projectName ?? '')}/deb/${encodeURIComponent(repo.name)}/${row.storage_pool_path}`
-                    : undefined
-                }
-                downloadLabel="Download .deb"
-                onDelete={
-                  canUpload && row.storage_pool_path
-                    ? () => {
-                        setDeleteError(null);
-                        setPkgPendingDelete(row);
-                      }
-                    : undefined
-                }
-                deleteLabel="Delete .deb"
-                deletePending={
-                  deletePkgMut.isPending &&
-                  pkgPendingDelete?.id === row.id
-                }
-              />
-            )}
-          />
-        )}
+          )}
+        </RepoContentList>
       </div>
-
-      {/* Sync dialog */}
-      <Dialog open={syncOpen} onOpenChange={setSyncOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Sync from URL</DialogTitle>
-            <DialogDescription>
-              Download Debian packages from an external repository URL.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="space-y-3 py-2">
-            <div className="space-y-1.5">
-              <Label>Source URL</Label>
-              <Input placeholder="https://deb.example.com/ubuntu jammy main" />
-            </div>
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setSyncOpen(false)}>
-              Cancel
-            </Button>
-            <Button
-              onClick={() => {
-                toast.info('Sync requested (API not yet connected).');
-                setSyncOpen(false);
-              }}
-            >
-              Sync
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
 
       {/* Delete-package confirm (wired to
           DELETE /api/v1/projects/{name}/repos/deb/{repo}/pool/*). */}

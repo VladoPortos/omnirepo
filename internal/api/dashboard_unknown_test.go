@@ -18,6 +18,9 @@ func TestDashboardCountsUnknownFindings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := s.db.Writer.Exec("INSERT INTO raw_files(repo_id,path) VALUES (?, 'file')", rid); err != nil {
+		t.Fatal(err)
+	}
 	result, err := s.db.Writer.Exec(`INSERT INTO scans(repo_id,artifact_kind,artifact_id,status) VALUES (?,'raw','file','done')`, rid)
 	if err != nil {
 		t.Fatal(err)

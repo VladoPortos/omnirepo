@@ -1,360 +1,335 @@
-/**
- * Standalone per-artifact scan report page.
- *
- * Route: /projects/:name/:type/:repo/scans/:id
- *
- * Shows:
- *   - artifact identity + scan metadata header
- *   - group-by-package summary (top CVE counts per package)
- *   - severity filter chips + text search
- *   - vulnerability table with external NVD links
- *   - SBOM download
- *
- * Renders even when the URL's :type doesn't match the scan's
- * artifact_kind — we read the authoritative repo_id + artifact_kind
- * from the scan row, so the breadcrumb path is cosmetic.
- */
-
 import { Fragment, useMemo, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
-import {
-  ArrowLeft,
-  Download,
-  ExternalLink,
-  PackageOpen,
-  ShieldAlert,
-} from 'lucide-react';
-import { Button } from '@/components/ui/button';
-import { Badge } from '@/components/ui/badge';
-import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
-import { SeverityBadge } from '@/components/common/SeverityBadge';
-import { InlineSearch } from '@/components/common/InlineSearch';
-import { EmptyState } from '@/components/common/EmptyState';
-import { SkeletonCard } from '@/components/common/SkeletonCard';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
+import { ArrowLeft, ChevronDown, ChevronRight, Clock, Download, ExternalLink, Search, ShieldAlert } from 'lucide-react';
+import { ApiError, envelopeFromError } from '@/api/client';
 import { useScan, useScanVulnerabilities, sbomDownloadURL } from '@/api/queries';
-import { formatDate } from '@/lib/format';
 import type { Vulnerability } from '@/api/types';
-
-const SEVERITY_ORDER = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'UNKNOWN'] as const;
-type SeverityUpper = (typeof SEVERITY_ORDER)[number];
-
-interface SeverityCounts {
-  critical?: number;
-  high?: number;
-  medium?: number;
-  low?: number;
-  unknown?: number;
-}
-
-function parseSummary(raw: string): SeverityCounts {
-  if (!raw) return {};
-  try {
-    return JSON.parse(raw) as SeverityCounts;
-  } catch {
-    return {};
-  }
-}
-
-function nvdURL(cveID: string): string {
-  // NVD is the canonical CVE record. Ghsa / vendor advisories could be
-  // layered in later, but NVD works for every CVE ID we might see.
-  return `https://nvd.nist.gov/vuln/detail/${encodeURIComponent(cveID)}`;
-}
+import { Button, buttonVariants } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
+import { CopyButton } from '@/components/common/CopyButton';
+import { EmptyState } from '@/components/common/EmptyState';
+import { ErrorEnvelopeRenderer } from '@/components/common/ErrorEnvelope';
+import { SeverityBadge } from '@/components/common/SeverityBadge';
+import { SkeletonCard } from '@/components/common/SkeletonCard';
+import { formatDate } from '@/lib/format';
+import {
+  advisoryURL,
+  filterFindings,
+  parseScanSummary,
+  severities,
+  severityOf,
+  summarizeFindings,
+} from '@/lib/scan-report';
 
 export function ScanReportPage() {
-  const { name: projectName, type: repoType, repo: repoName, id: scanIDParam } =
-    useParams<{ name: string; type: string; repo: string; id: string }>();
-  const scanID = Number(scanIDParam);
-
+  const { name = '', type = '', repo = '', id = '' } = useParams();
+  const repoHref = `/projects/${[name, type, repo].map(encodeURIComponent).join('/')}?tab=scan`;
+  const scanID = /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id)) ? Number(id) : null;
   const scanQ = useScan(scanID);
-  const vulnsQ = useScanVulnerabilities(scanID);
+  const scan = scanQ.data;
+  // A queued scan can return an empty array before the worker commits its
+  // findings. Never let that response enter the finished report's cache.
+  const findings = useScanVulnerabilities(scan?.status === 'done' ? scan.id : null);
 
-  const [severityFilter, setSeverityFilter] = useState<SeverityUpper[]>([]);
-  const [search, setSearch] = useState('');
-
-  // Stable identity so the memos below don't recompute every render.
-  const vulns = useMemo(() => vulnsQ.data ?? [], [vulnsQ.data]);
-  const summary = useMemo(
-    () => parseSummary(scanQ.data?.severity_summary_json ?? ''),
-    [scanQ.data],
-  );
-
-  const filtered = useMemo(() => {
-    const q = search.toLowerCase().trim();
-    return vulns.filter((v) => {
-      if (
-        severityFilter.length > 0 &&
-        !severityFilter.includes(v.severity as SeverityUpper)
-      ) {
-        return false;
-      }
-      if (!q) return true;
-      return (
-        v.cve_id.toLowerCase().includes(q) ||
-        v.package_name.toLowerCase().includes(q) ||
-        v.title.toLowerCase().includes(q)
-      );
-    });
-  }, [vulns, severityFilter, search]);
-
-  // Group-by-package — derived from unfiltered vulns so the summary
-  // always shows the full shape of the repo's exposure, not a filtered
-  // subset.
-  const byPackage = useMemo(() => {
-    const acc = new Map<
-      string,
-      { total: number; counts: Record<string, number> }
-    >();
-    for (const v of vulns) {
-      const entry = acc.get(v.package_name) ?? { total: 0, counts: {} };
-      entry.total += 1;
-      const key = v.severity.toLowerCase();
-      entry.counts[key] = (entry.counts[key] ?? 0) + 1;
-      acc.set(v.package_name, entry);
-    }
-    return Array.from(acc.entries())
-      .map(([name, v]) => ({ name, ...v }))
-      .sort((a, b) => b.total - a.total)
-      .slice(0, 8);
-  }, [vulns]);
-
-  if (scanQ.isLoading || vulnsQ.isLoading) {
-    return (
-      <div className="space-y-4">
-        <SkeletonCard />
-      </div>
-    );
-  }
-
-  if (vulnsQ.isError) {
-    return <EmptyState icon={ShieldAlert} title="Unable to load findings" description="The complete report could not be loaded. Refresh to try again." />;
-  }
-  if (scanQ.isError || !scanQ.data) {
+  if (scanQ.isLoading) return <SkeletonCard />;
+  if (!scanID || (scanQ.error instanceof ApiError && scanQ.error.status === 404)) {
     return (
       <EmptyState
         icon={ShieldAlert}
         title="Scan not found"
-        description="This scan has been pruned or never existed."
+        description="This scan may have been removed from the repository’s history."
+        primaryCTA={{ label: 'Back to repo', to: repoHref }}
+      />
+    );
+  }
+  if (scanQ.isError || !scan) {
+    return (
+      <ErrorEnvelopeRenderer
+        mode="page"
+        envelope={envelopeFromError(scanQ.error, 'Unable to load scan.')}
+        onRetry={() => void scanQ.refetch()}
       />
     );
   }
 
-  const scan = scanQ.data;
-  const totalVulns = vulns.length;
-  const repoHref = `/projects/${encodeURIComponent(projectName ?? '')}/${encodeURIComponent(repoType ?? '')}/${encodeURIComponent(repoName ?? '')}`;
+  const summary = parseScanSummary(scan.severity_summary_json);
+  const expected = summary && Object.values(summary).reduce((sum, count) => sum + count, 0);
+  const timestamp = scan.finished_at || scan.started_at || scan.created_at;
+  const stage = scan.finished_at ? 'Finished' : scan.started_at ? 'Started' : 'Queued';
 
   return (
-    <div className="space-y-4">
-      {/* Header */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0 space-y-1">
-          <div className="flex items-center gap-2">
-            <Button
-              variant="ghost"
-              size="sm"
-              nativeButton={false}
-              render={<Link to={repoHref} />}
-            >
-              <ArrowLeft className="mr-1.5 size-4" />
-              Back to repo
-            </Button>
-          </div>
-          <h1 className="truncate text-2xl font-semibold" title={scan.artifact_id}>
-            {scan.artifact_id}
-          </h1>
-          <p className="text-sm text-muted-foreground">
-            {scan.artifact_kind} · scanned {formatDate(scan.finished_at || scan.started_at || scan.created_at)}
-            {scan.trivy_db_version && (
-              <>
-                {' · Trivy DB '}
-                <code className="text-xs">{scan.trivy_db_version}</code>
-              </>
-            )}
-          </p>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            nativeButton={false}
-            render={<a href={sbomDownloadURL(scan.id)} />}
-          >
-            <Download className="mr-1.5 size-4" />
+    <div className="min-w-0 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Link to={repoHref} className={buttonVariants({ variant: "ghost", size: "sm" })}>
+          <ArrowLeft aria-hidden="true" />
+          Back to repo
+        </Link>
+        {scan.status === 'done' && scan.sbom_path && (
+          <a className={buttonVariants({ variant: "outline", size: "sm" })} href={sbomDownloadURL(scan.id)}>
+            <Download aria-hidden="true" />
             Download SBOM
-          </Button>
-        </div>
+          </a>
+        )}
       </div>
-
-      {/* Severity summary strip */}
-      {totalVulns > 0 ? (
-        <div className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/30 px-3 py-2">
-          <span className="text-sm font-semibold">
-            {totalVulns.toLocaleString()} finding{totalVulns === 1 ? '' : 's'}:
-          </span>
-          {SEVERITY_ORDER.map((sev) => {
-            const n = summary[sev.toLowerCase() as keyof SeverityCounts] ?? 0;
-            if (n === 0) return null;
-            return <SeverityBadge key={sev} severity={sev.toLowerCase()}>{n}</SeverityBadge>;
-          })}
+      <header className="space-y-1">
+        <h1 className="text-balance text-2xl font-semibold">Scan report</h1>
+        <div className="flex min-w-0 items-center gap-2">
+          <code className="truncate text-sm" title={scan.artifact_id}>{scan.artifact_id}</code>
+          <CopyButton text={scan.artifact_id} aria-label="Copy artifact ID" />
         </div>
-      ) : vulnsQ.isSuccess ? (
-        <div className="rounded-md border border-teal-500/20 bg-teal-500/5 px-3 py-2 text-sm text-teal-700 dark:text-teal-400">
-          No vulnerabilities found — last scan reported clean.
-        </div>
-      ) : null}
+        <p className="wrap-anywhere text-sm text-muted-foreground">
+          {scan.artifact_kind} · {stage} {formatDate(timestamp)}
+          {scan.trivy_db_version && <> · Trivy DB <code>{scan.trivy_db_version}</code></>}
+        </p>
+      </header>
 
-      {/* Group-by-package summary */}
-      {byPackage.length > 0 && (
-        <div className="rounded-md border">
-          <div className="flex items-center gap-2 border-b px-3 py-2">
-            <PackageOpen className="size-4 text-muted-foreground" />
-            <h2 className="text-sm font-semibold">Top affected packages</h2>
-          </div>
-          <ul className="divide-y">
-            {byPackage.map((p) => (
-              <li key={p.name} className="flex items-center justify-between gap-3 px-3 py-2">
-                <button
-                  type="button"
-                  className="truncate font-mono text-sm text-primary hover:underline"
-                  onClick={() => setSearch(p.name)}
-                  title={`Filter to ${p.name}`}
-                >
-                  {p.name}
-                </button>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  {(['critical', 'high', 'medium', 'low', 'unknown'] as const).map((sev) => {
-                    const n = p.counts[sev] ?? 0;
-                    if (n === 0) return null;
-                    return (
-                      <SeverityBadge key={sev} severity={sev}>
-                        {n}
-                      </SeverityBadge>
-                    );
-                  })}
-                  <Badge variant="outline" className="text-xs tabular-nums">
-                    {p.total}
-                  </Badge>
-                </div>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-
-      {/* Filters */}
-      {totalVulns > 0 && (
-        <div className="flex flex-wrap items-center gap-2">
-          <ToggleGroup
-            multiple
-            size="sm"
-            value={severityFilter}
-            onValueChange={(v) => setSeverityFilter(v as SeverityUpper[])}
-          >
-            {SEVERITY_ORDER.map((sev) => {
-              const n = summary[sev.toLowerCase() as keyof SeverityCounts] ?? 0;
-              if (n === 0) return null;
-              return (
-                <ToggleGroupItem key={sev} value={sev} className="text-xs">
-                  {sev.charAt(0) + sev.slice(1).toLowerCase()} ({n})
-                </ToggleGroupItem>
-              );
-            })}
-          </ToggleGroup>
-          <InlineSearch
-            value={search}
-            onChange={setSearch}
-            placeholder="Search CVE, package, title..."
-            className="max-w-sm"
+      {scan.status === 'failed' ? (
+        <EmptyState
+          icon={ShieldAlert}
+          title="Scan failed"
+          description={<p className="wrap-anywhere whitespace-pre-wrap text-pretty">{scan.last_error || 'No report was produced.'}</p>}
+          primaryCTA={{ label: 'View repository', to: repoHref }}
+        />
+      ) : scan.status !== 'done' ? (
+        <EmptyState
+          icon={Clock}
+          title={scan.status === 'pending' ? 'Scan queued' : 'Scan in progress'}
+          description="Findings will be available when the scan finishes."
+          primaryCTA={{ label: 'Check status', onClick: () => void scanQ.refetch(), disabled: scanQ.isFetching }}
+        />
+      ) : findings.isError ? (
+        <div className="space-y-2">
+          <h2 className="text-lg font-semibold">Unable to load findings</h2>
+          <ErrorEnvelopeRenderer
+            envelope={envelopeFromError(findings.error, 'The complete report could not be loaded.')}
+            onRetry={() => void findings.refetch()}
           />
         </div>
-      )}
-
-      {/* Vuln table */}
-      {totalVulns > 0 && (
-        <VulnerabilityTable rows={filtered} totalUnfiltered={totalVulns} />
+      ) : !findings.data ? (
+        <SkeletonCard />
+      ) : findings.data.length === 0 && expected !== 0 ? (
+        <EmptyState
+          icon={ShieldAlert}
+          title="Incomplete report"
+          description="The report is empty, but the scan summary does not confirm zero findings."
+          primaryCTA={{ label: 'Retry', onClick: () => { void scanQ.refetch(); void findings.refetch(); } }}
+        />
+      ) : findings.data.length === 0 ? (
+        <EmptyState title="No findings reported" primaryCTA={{ label: 'View repository', to: repoHref }} />
+      ) : (
+        <>
+          {expected !== null && expected !== findings.data.length && (
+            <p role="alert" className="text-sm text-status-warning-foreground">
+              The scan summary reports {expected.toLocaleString()} findings. The list below contains {findings.data.length.toLocaleString()}.
+            </p>
+          )}
+          <Findings rows={findings.data} />
+        </>
       )}
     </div>
   );
 }
 
-function VulnerabilityTable({
-  rows,
-  totalUnfiltered,
-}: {
-  rows: Vulnerability[];
-  totalUnfiltered: number;
-}) {
-  const [expanded, setExpanded] = useState<number | null>(null);
+function Findings({ rows }: { rows: Vulnerability[] }) {
+  const [params, setParams] = useSearchParams();
+  const { counts, topPackages, fixable, ordered } = useMemo(() => summarizeFindings(rows), [rows]);
+  const filtered = useMemo(() => filterFindings(ordered, params), [ordered, params]);
+  const cve = params.get('cve');
+  const pkg = params.get('package');
+  const severity = params.getAll('severity');
+  const query = params.get('q') ?? '';
+  const onlyFixes = params.get('fix') === '1';
+  const hasFilters = cve || pkg || severity.length > 0 || query || onlyFixes;
 
-  if (rows.length === 0) {
-    return (
-      <p className="rounded-md border bg-muted/20 px-3 py-6 text-center text-sm text-muted-foreground">
-        No findings match the current filter. {totalUnfiltered.toLocaleString()} total in scan.
-      </p>
-    );
+  function setFilter(key: string, values: string[]) {
+    const next = new URLSearchParams(params);
+    next.delete(key);
+    for (const value of values) if (value) next.append(key, value);
+    setParams(next, { replace: true });
   }
 
   return (
-    <div className="overflow-x-auto rounded-md border">
-      <table className="w-full text-sm">
-        <thead className="border-b bg-muted/30 text-left">
+    <section className="space-y-3" aria-label="Scan findings">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-lg font-semibold tabular-nums" aria-live="polite">
+          {hasFilters && `${filtered.length.toLocaleString()} of `}
+          {rows.length.toLocaleString()} {rows.length === 1 ? 'finding' : 'findings'}
+        </h2>
+        {hasFilters && (
+          <Button variant="link" size="sm" onClick={() => setParams({}, { replace: true })}>Clear filters</Button>
+        )}
+      </div>
+      {(cve || pkg) && (
+        <div className="flex flex-wrap gap-x-4 gap-y-1 rounded-md border bg-muted/40 px-3 py-2 text-sm wrap-anywhere">
+          {cve && <span>Finding <code className="text-xs">{cve}</code></span>}
+          {pkg && <span>Package <code className="text-xs">{pkg}</code></span>}
+        </div>
+      )}
+      <div className="flex flex-wrap items-center gap-3">
+        <div className="relative w-full sm:max-w-sm">
+          <Search aria-hidden="true" className="absolute top-2 left-2 size-4 text-muted-foreground" />
+          <Input
+            type="search"
+            aria-label="Search findings"
+            placeholder="Search ID, package, title or version"
+            className="pl-8"
+            value={query}
+            onChange={(e) => setFilter('q', [e.target.value])}
+          />
+        </div>
+        <Label>
+          <Checkbox checked={onlyFixes} onCheckedChange={(checked) => setFilter('fix', checked ? ['1'] : [])} />
+          Fix available
+          <span aria-hidden="true" className="text-muted-foreground tabular-nums">({fixable.toLocaleString()})</span>
+        </Label>
+      </div>
+      <ToggleGroup
+        multiple
+        aria-label="Filter by severity"
+        variant="outline"
+        spacing={1}
+        size="sm"
+        className="max-w-full flex-wrap gap-1"
+        value={severity}
+        onValueChange={(selected) => setFilter('severity', selected)}
+      >
+        {severities.map((level) => counts[level] > 0 && (
+          <ToggleGroupItem key={level} value={level} className="text-xs tabular-nums aria-pressed:border-foreground">
+            {level.charAt(0) + level.slice(1).toLowerCase()} ({counts[level].toLocaleString()})
+          </ToggleGroupItem>
+        ))}
+      </ToggleGroup>
+      {topPackages.length > 1 && !cve && !pkg && (
+        <Collapsible>
+          <CollapsibleTrigger className="group flex items-center gap-1 rounded-sm text-sm font-semibold focus-visible:ring-2">
+            <ChevronRight className="size-4 group-aria-expanded:rotate-90" aria-hidden="true" />
+            Top affected packages
+          </CollapsibleTrigger>
+          <CollapsibleContent>
+            <div className="flex flex-wrap gap-2 pt-2">
+              {topPackages.map(([name, count]) => (
+                <Button
+                  key={name}
+                  size="sm"
+                  variant="outline"
+                  className="max-w-full"
+                  onClick={() => setFilter('package', [name])}
+                >
+                  <code className="truncate text-xs">{name}</code>
+                  <span className="text-xs text-muted-foreground tabular-nums">{count.toLocaleString()}</span>
+                </Button>
+              ))}
+            </div>
+          </CollapsibleContent>
+        </Collapsible>
+      )}
+      {filtered.length === 0 ? (
+        <p role="status" className="rounded-lg border py-6 text-center text-sm text-muted-foreground">
+          No findings match these filters.
+        </p>
+      ) : (
+        <FindingTable key={params.toString()} rows={filtered} />
+      )}
+    </section>
+  );
+}
+
+const PAGE_SIZE = 50;
+
+function FindingTable({ rows }: { rows: Vulnerability[] }) {
+  const [limit, setLimit] = useState(PAGE_SIZE);
+  const [expanded, setExpanded] = useState<number | null>(null);
+  return (
+    <div className="rounded-lg border">
+      <table className="block w-full table-fixed text-left text-sm lg:table">
+        <caption className="sr-only">Findings with installed and fixed versions</caption>
+        <thead className="hidden border-b bg-muted/40 lg:table-header-group">
           <tr>
-            <th className="px-3 py-2 font-semibold">Severity</th>
-            <th className="px-3 py-2 font-semibold">CVE</th>
-            <th className="px-3 py-2 font-semibold">Package</th>
-            <th className="px-3 py-2 font-semibold">Installed</th>
-            <th className="px-3 py-2 font-semibold">Fixed in</th>
-            <th className="px-3 py-2 font-semibold">Title</th>
+            <th className="w-28 px-3 py-2 font-semibold">Severity</th>
+            <th className="px-3 py-2 font-semibold">Finding</th>
+            <th className="w-1/5 px-3 py-2 font-semibold">Package</th>
+            <th className="w-1/6 px-3 py-2 font-semibold">Installed</th>
+            <th className="w-1/6 px-3 py-2 font-semibold">Fixed in</th>
           </tr>
         </thead>
-        <tbody>
-          {rows.map((v) => (
-            <Fragment key={v.id}>
-              <tr
-                className="cursor-pointer border-b last:border-b-0 hover:bg-muted/40"
-                onClick={() => setExpanded(expanded === v.id ? null : v.id)}
-              >
-                <td className="px-3 py-2 align-top">
-                  <SeverityBadge severity={v.severity.toLowerCase()} />
-                </td>
-                <td className="px-3 py-2 align-top">
-                  <a
-                    className="inline-flex items-center gap-1 font-mono text-xs text-primary hover:underline"
-                    href={nvdURL(v.cve_id)}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    {v.cve_id}
-                    <ExternalLink className="size-3" />
-                  </a>
-                </td>
-                <td className="px-3 py-2 align-top font-mono text-xs">{v.package_name}</td>
-                <td className="px-3 py-2 align-top font-mono text-xs text-muted-foreground">
-                  {v.package_version || '—'}
-                </td>
-                <td className="px-3 py-2 align-top font-mono text-xs">
-                  {v.fixed_version ? (
-                    <span className="text-teal-600 dark:text-teal-400">{v.fixed_version}</span>
-                  ) : (
-                    <span className="text-muted-foreground">—</span>
-                  )}
-                </td>
-                <td className="px-3 py-2 align-top">
-                  <span className="line-clamp-2">{v.title || '(no title)'}</span>
-                </td>
-              </tr>
-              {expanded === v.id && v.description && (
-                <tr className="border-b bg-muted/20">
-                  <td colSpan={6} className="px-3 py-3 text-sm text-muted-foreground">
-                    {v.description}
+        <tbody className="block divide-y lg:table-row-group">
+          {rows.slice(0, limit).map((v) => {
+            const url = advisoryURL(v.cve_id);
+            const open = expanded === v.id;
+            return (
+              <Fragment key={v.id}>
+                <tr className="grid grid-cols-2 gap-2 p-3 align-top wrap-anywhere hover:bg-muted/20 lg:table-row">
+                  <td className="col-span-2 lg:p-3">
+                    <SeverityBadge severity={severityOf(v.severity)} />
+                  </td>
+                  <td className="col-span-2 lg:p-3">
+                    <div className="flex items-start gap-2">
+                      <Button
+                        variant="ghost"
+                        size="icon-xs"
+                        aria-label={`Details for ${v.cve_id} in ${v.package_name}`}
+                        aria-expanded={open}
+                        aria-controls={open ? `details-${v.id}` : undefined}
+                        onClick={() => setExpanded(open ? null : v.id)}
+                      >
+                        {open ? <ChevronDown /> : <ChevronRight />}
+                      </Button>
+                      <div className="min-w-0">
+                        {url ? (
+                          <a
+                            className="font-mono text-xs underline underline-offset-2"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            href={url}
+                          >
+                            {v.cve_id} <ExternalLink aria-hidden="true" className="inline size-3" />
+                          </a>
+                        ) : <code className="text-xs">{v.cve_id || 'Unspecified ID'}</code>}
+                        <p className="line-clamp-2 text-pretty text-sm">{v.title}</p>
+                      </div>
+                    </div>
+                  </td>
+                  <td className="col-span-2 font-mono text-xs lg:p-3">
+                    <span className="mr-2 font-sans text-muted-foreground lg:hidden">Package</span>
+                    {v.package_name || '—'}
+                  </td>
+                  <td className="font-mono text-xs tabular-nums lg:p-3">
+                    <span className="block font-sans text-muted-foreground lg:hidden">Installed</span>
+                    {v.package_version || '—'}
+                  </td>
+                  <td className="text-xs lg:p-3">
+                    <span className="block text-muted-foreground lg:hidden">Fixed in</span>
+                    {v.fixed_version.trim() ? (
+                      <code className="text-status-healthy-foreground tabular-nums">{v.fixed_version}</code>
+                    ) : (
+                      <span className="text-muted-foreground">No fix listed</span>
+                    )}
                   </td>
                 </tr>
-              )}
-            </Fragment>
-          ))}
+                {open && (
+                  <tr className="block bg-muted/30 lg:table-row">
+                    <td colSpan={5} id={`details-${v.id}`} className="block space-y-2 p-3 wrap-anywhere lg:table-cell">
+                      <p className="font-semibold text-pretty">{v.title || v.cve_id}</p>
+                      <p className="whitespace-pre-wrap text-pretty">{v.description || 'No description provided.'}</p>
+                    </td>
+                  </tr>
+                )}
+              </Fragment>
+            );
+          })}
         </tbody>
       </table>
+      {rows.length > limit && (
+        <div className="flex justify-center border-t p-3">
+          <Button variant="outline" size="sm" onClick={() => setLimit(limit + PAGE_SIZE)}>
+            Show more ({(rows.length - limit).toLocaleString()} remaining)
+          </Button>
+        </div>
+      )}
     </div>
   );
 }

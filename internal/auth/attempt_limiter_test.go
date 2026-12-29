@@ -81,3 +81,23 @@ func TestAttemptLimiter_EvictsOldestPeerAtBound(t *testing.T) {
 	}
 	permit.Release()
 }
+
+func TestAttemptLimiterSuccessReturnsJustOneReservation(t *testing.T) {
+	limiter := auth.NewAttemptLimiter(auth.AttemptLimiterConfig{Burst: 2, RefillInterval: time.Hour})
+	failure, _, _ := limiter.Acquire("peer")
+	failure.Release()
+	for range 20 {
+		permit, _, ok := limiter.Acquire("peer")
+		if !ok {
+			t.Fatal("valid session depleted the peer budget")
+		}
+		permit.Succeed()
+		permit.Succeed()
+		permit.Release()
+	}
+	failure, _, _ = limiter.Acquire("peer")
+	failure.Release()
+	if _, _, allowed := limiter.Acquire("peer"); allowed {
+		t.Fatal("earlier failure was lost")
+	}
+}

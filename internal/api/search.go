@@ -3,7 +3,7 @@
 // GET /api/v1/search?q=&kind=&severity=&project=&limit=&cursor=
 //
 // Calls DB.SearchAll with FTS5 MATCH across all virtual tables. Results
-// are filtered by project membership — non-super-admin actors only see
+// are filtered before ranking by project membership — non-super-admin actors only see
 // results from projects they belong to.
 package api
 
@@ -46,11 +46,12 @@ func (d Deps) handleSearch(w http.ResponseWriter, r *http.Request) {
 
 	pp := ParsePaginationParams(r)
 	params := metadata.SearchParams{
-		Query:    q,
-		Kind:     r.URL.Query().Get("kind"),
-		Severity: r.URL.Query().Get("severity"),
-		Project:  r.URL.Query().Get("project"),
-		Limit:    pp.Limit,
+		Query:             q,
+		VisibleProjectIDs: visibleProjectIDs(r.Context(), d.Members, actor),
+		Kind:              r.URL.Query().Get("kind"),
+		Severity:          r.URL.Query().Get("severity"),
+		Project:           r.URL.Query().Get("project"),
+		Limit:             pp.Limit,
 	}
 
 	results, err := d.DB.SearchAll(r.Context(), params)
@@ -59,33 +60,8 @@ func (d Deps) handleSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Filter by project visibility (audit finding #8 — now handles
-	// project-scoped API keys too). nil = super-admin, no filter.
-	var memberProjectNames map[string]struct{}
-	if ids := visibleProjectIDs(r.Context(), d.Members, actor); ids != nil {
-		memberProjectNames = make(map[string]struct{}, len(ids))
-		for _, pid := range ids {
-			p, err := d.Projects.FindByID(r.Context(), pid)
-			if err == nil {
-				memberProjectNames[p.Name] = struct{}{}
-			}
-		}
-	}
-
 	items := make([]searchResultItem, 0, len(results))
 	for _, res := range results {
-		// Filter: if actor is not super-admin, only include results from
-		// projects the actor is a member of. ProjectName is populated by
-		// JOINing each FTS arm back to repos/projects.
-		if memberProjectNames != nil {
-			if res.ProjectName == "" {
-				// CVE results have no project association; skip for non-admins.
-				continue
-			}
-			if _, ok := memberProjectNames[res.ProjectName]; !ok {
-				continue
-			}
-		}
 		items = append(items, searchResultItem{
 			Kind:     res.Kind,
 			EntityID: res.EntityID,

@@ -17,6 +17,7 @@ const LABEL_MAP: Record<string, string> = {
   '': 'Dashboard',
   projects: 'Projects',
   search: 'Search',
+  findings: 'Findings',
   admin: 'Admin',
   users: 'Users',
   audit: 'Audit Log',
@@ -66,7 +67,7 @@ export function Breadcrumbs() {
   const isNotFound = matches.some((m) => m.id === 'not-found');
 
   return (
-    <Breadcrumb className="px-8 pt-4 pb-2">
+    <Breadcrumb className="min-w-0 px-4 pt-4 pb-2 wrap-anywhere md:px-8">
       <BreadcrumbList>
         <BreadcrumbItem>
           <BreadcrumbLink render={<Link to="/" />}>
@@ -106,16 +107,15 @@ export function Breadcrumbs() {
             path = `/projects/${segments[1]}`;
           }
 
-          // `.../scans` is a REST prefix under a repo, not a landing page;
-          // rendering it as a link would 404. Make it a non-link label so
-          // the crumb chain still reads correctly for scan report URLs.
+          // The report list lives in the repository’s Scan Results tab.
           const isScansPrefixCrumb =
             segments[0] === 'projects' &&
             segment === 'scans' &&
             index === 4 &&
             segments.length === 6;
 
-          const nonLink = isLast || isScansPrefixCrumb || isNotFound;
+          if (isScansPrefixCrumb) path = '/' + segments.slice(0, 4).join('/') + '?tab=scan';
+          const nonLink = isLast || isNotFound;
           return (
             <span key={segmentPath} className="contents">
               <BreadcrumbSeparator />

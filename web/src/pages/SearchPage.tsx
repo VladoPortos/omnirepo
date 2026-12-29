@@ -63,44 +63,10 @@ const resultVariants = {
   exit: { opacity: 0, y: -4, transition: { duration: 0.1 } },
 };
 
-// Build the most specific route the data supports. Repo results
-// deep-link into the project's tab for that repo kind; artifact/package
-// results land on the repo detail page; CVE results stay on /search
-// (we don't have a CVE detail page yet).
 function resultRoute(result: SearchResult): string {
-  const parts = result.location.split('/').filter(Boolean);
-  switch (result.kind) {
-    case 'repo': {
-      // location = "project/repo" for repo kind, project is parts[0], repo is parts[1].
-      if (parts.length >= 2) {
-        return `/projects/${parts[0]}`;
-      }
-      if (parts.length === 1) {
-        return `/projects/${parts[0]}`;
-      }
-      return '/projects';
-    }
-    case 'artifact':
-    case 'rpm':
-    case 'deb':
-    case 'pypi':
-    case 'helm': {
-      // location = "project/repo" (artifact FTS join), result.name is the
-      // artifact name. Send the user to the repo detail so they land on
-      // the listing that contains the artifact.
-      if (parts.length >= 2) {
-        return `/projects/${parts[0]}/${result.kind === 'artifact' ? 'raw' : result.kind}/${parts[1]}`;
-      }
-      if (parts.length === 1) {
-        return `/projects/${parts[0]}`;
-      }
-      return '/projects';
-    }
-    case 'cve':
-      return '/search';
-    default:
-      return parts.length > 0 ? `/projects/${parts[0]}` : '/search';
-  }
+  if (result.kind === 'cve') return '/findings?q=' + encodeURIComponent(result.name);
+  const parts = result.location.split('/');
+  return parts.length === 3 ? '/projects/' + parts.map(encodeURIComponent).join('/') : '/projects';
 }
 
 export function SearchPage() {
@@ -137,9 +103,9 @@ export function SearchPage() {
 
   const debouncedQuery = useDebounce(query, 300);
 
-  // Derive single filter values from multi-select (API takes single values)
+  // Severity filtering runs before the server limits the results.
   const kindParam = kindFilters.length === 1 ? kindFilters[0] : undefined;
-  const severityParam = severityFilters.length === 1 ? severityFilters[0] : undefined;
+  const severityParam = severityFilters.join(',') || undefined;
 
   const { data, isLoading, isFetching } = useSearch(
     debouncedQuery,
@@ -151,7 +117,7 @@ export function SearchPage() {
   const { data: projectsData } = useProjects();
   const projects = projectsData?.items ?? [];
 
-  // Client-side filter when multiple kind/severity chips selected
+  // Client-side filter when multiple kind chips are selected
   const filteredResults = useMemo(() => {
     if (!data?.items) return [];
     let results = data.items;

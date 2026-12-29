@@ -17,6 +17,7 @@ import { LoginPage } from '@/pages/LoginPage';
 import { SetupPage } from '@/pages/SetupPage';
 import { ChangePasswordPage } from '@/pages/ChangePasswordPage';
 import { NotFoundPage } from '@/pages/NotFoundPage';
+import { FindingsPage } from '@/pages/FindingsPage';
 import { DashboardPage } from '@/pages/DashboardPage';
 import { ProjectsPage } from '@/pages/ProjectsPage';
 import { ProjectDetailPage } from '@/pages/ProjectDetailPage';
@@ -301,6 +302,7 @@ export const router = createBrowserRouter([
     ),
     children: [
       { index: true, element: <DashboardPage /> },
+      { path: 'findings', element: <FindingsPage /> },
       { path: 'projects', element: <ProjectsPage /> },
       // Project settings page (currently only the Upstream credentials
       // tab). More specific path than the detail page below, so React

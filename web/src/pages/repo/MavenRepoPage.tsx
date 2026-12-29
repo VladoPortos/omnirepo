@@ -36,10 +36,11 @@ import {
   DialogDescription,
   DialogFooter,
 } from '@/components/ui/dialog';
+import { RepoContentList } from '@/components/common/RepoContentList';
 import { RepoPageLayout } from './RepoPageLayout';
 import { formatBytes, formatDate } from '@/lib/format';
 import { envelopeFromError, type ApiErrorEnvelope } from '@/api/client';
-import { useRepoContent, useDeleteMavenArtifact } from '@/api/queries';
+import { useRepoContentLoadMore, useDeleteMavenArtifact } from '@/api/queries';
 import { useRoleFor } from '@/hooks/useAuth';
 import type { Repo } from '@/api/types';
 
@@ -97,11 +98,12 @@ export function MavenRepoPage({ repo }: MavenRepoPageProps) {
   const canDelete = isMaintainer;
   const hostname = window.location.host;
 
-  const { data: contentRows } = useRepoContent(projectName ?? '', 'maven', repo.name);
+  const content = useRepoContentLoadMore(projectName ?? '', 'maven', repo.name);
+  const contentRows = content.items;
 
   const rows: MavenArtifactFile[] = useMemo(
     () =>
-      (contentRows ?? []).map((row) => {
+      contentRows.map((row) => {
         const e = (row.extra ?? {}) as Record<string, unknown>;
         return {
           coords: row.name,
@@ -222,30 +224,35 @@ export function MavenRepoPage({ repo }: MavenRepoPageProps) {
           className="max-w-sm"
         />
 
-        {/* Artifact-file table — empty state when nothing deployed yet */}
-        {rows.length === 0 ? (
-          <EmptyState
-            icon={Terminal}
-            title="No artifacts yet"
-            description="Deploy your first artifact using the snippets below."
-          >
-            <SnippetList
-              repoType="maven"
-              projectName={projectName ?? ''}
-              repoName={repo.name}
-              hostname={hostname}
-              className="w-full max-w-2xl"
+        <RepoContentList content={content} unit="files">
+          {rows.length === 0 ? (
+            <EmptyState
+              icon={Terminal}
+              title="No artifacts yet"
+              description={isMaintainer
+                ? 'Deploy your first artifact using the snippets below.'
+                : 'Ask a maintainer to publish an artifact.'}
+            >
+              {isMaintainer && (
+                <SnippetList
+                  repoType="maven"
+                  projectName={projectName ?? ''}
+                  repoName={repo.name}
+                  hostname={hostname}
+                  className="w-full max-w-2xl"
+                />
+              )}
+            </EmptyState>
+          ) : (
+            <DataTable
+              columns={columns}
+              data={filtered}
+              sort={sort}
+              onSort={(col, dir) => setSort({ column: col, direction: dir })}
+              emptyMessage="No loaded artifact files match the filter."
             />
-          </EmptyState>
-        ) : (
-          <DataTable
-            columns={columns}
-            data={filtered}
-            sort={sort}
-            onSort={(col, dir) => setSort({ column: col, direction: dir })}
-            emptyMessage="No artifact files match the filter."
-          />
-        )}
+          )}
+        </RepoContentList>
       </div>
 
       {/* Delete-file confirm (wired to

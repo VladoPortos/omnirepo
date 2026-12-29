@@ -71,8 +71,7 @@ func BasicOrAPIKey(d Deps) func(http.Handler) http.Handler {
 			}
 
 			// Password path (argon2id).
-			actor, authed := authenticatePassword(r.Context(), d, login, pw)
-			releaseAttemptPermit(r.Context(), authed)
+			actor, authed := AuthenticateBasicPassword(r.Context(), d, login, pw)
 			if !authed {
 				writeJSON401Basic(w, r)
 				return
@@ -82,9 +81,14 @@ func BasicOrAPIKey(d Deps) func(http.Handler) http.Handler {
 	}
 }
 
-// authenticatePassword looks up the user by login, verifies the password via
-// argon2id, and returns an Actor on success.
-func authenticatePassword(ctx context.Context, d Deps, login, password string) (auth.Actor, bool) {
+// AuthenticateBasicPassword handles the password branch shared by BasicOrAPIKey
+// and direct OCI requests. Finish the attempt before serving the response body,
+// which can be a large layer transfer.
+func AuthenticateBasicPassword(ctx context.Context, d Deps, login, password string) (actor auth.Actor, verified bool) {
+	defer func() { releaseAttemptPermit(ctx, verified) }()
+	if d.Users == nil {
+		return auth.Actor{}, false
+	}
 	if err := auth.LoginValid(login); err != nil {
 		auth.VerifyFixedCost(password)
 		return auth.Actor{}, false

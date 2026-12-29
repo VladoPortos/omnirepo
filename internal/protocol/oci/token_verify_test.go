@@ -5,8 +5,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
+
+	"github.com/vladoportos/omnirepo/internal/auth"
+	authmw "github.com/vladoportos/omnirepo/internal/auth/middleware"
 )
 
 // TestChallenge_IgnoresXForwardedProto is the regression guard. An
@@ -110,4 +114,34 @@ func TestRouteIsolation(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("root: %d", resp.StatusCode)
 	}
+}
+
+// OCI clients can send Basic credentials on every blob and manifest request.
+// A verified password must release its slot before the next request.
+func TestOCIBasicPasswordAccounting(t *testing.T) {
+	f := newOCIFixture(t)
+	limiter := auth.NewAttemptLimiter(auth.AttemptLimiterConfig{
+		Burst: 1, MaxConcurrent: 1, RefillInterval: time.Hour,
+	})
+	h := authmw.PasswordAttemptThrottle(limiter)(f.handler.VerifyBearer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := auth.ActorFromContext(r.Context())
+		if !ok || actor.ID != f.userID {
+			t.Fatal("expected actor from verified Basic credentials")
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})))
+	request := func(password string, want int) {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodHead, "/v2/test/docker/app/manifests/stable", nil)
+		r.SetBasicAuth(f.login, password)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("status = %d, want %d", w.Code, want)
+		}
+	}
+	request(f.password, http.StatusNoContent)
+	request(f.password, http.StatusNoContent)
+	request("incorrect", http.StatusUnauthorized)
+	request(f.password, http.StatusTooManyRequests)
 }

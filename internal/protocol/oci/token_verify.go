@@ -9,6 +9,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 
 	"github.com/vladoportos/omnirepo/internal/auth"
+	authmw "github.com/vladoportos/omnirepo/internal/auth/middleware"
 )
 
 // challenge writes the WWW-Authenticate Bearer challenge response per the
@@ -130,30 +131,7 @@ func (h *Handler) tryBasicAuth(r *http.Request) (auth.Actor, bool) {
 		}
 		return actor, true
 	}
-	// Password path — argon2id verify.
-	if h.users == nil {
-		return auth.Actor{}, false
-	}
-	if err := auth.LoginValid(login); err != nil {
-		auth.VerifyFixedCost(pw)
-		return auth.Actor{}, false
-	}
-	u, err := h.users.FindByLogin(r.Context(), login)
-	if err != nil {
-		auth.VerifyFixedCost(pw)
-		return auth.Actor{}, false
-	}
-	ok, verr := auth.VerifyPassword(u.PasswordHash, pw)
-	if verr != nil || !ok {
-		return auth.Actor{}, false
-	}
-	return auth.Actor{
-		ID:                 u.ID,
-		Login:              u.Login,
-		Kind:               auth.ActorKindUser,
-		IsSuperAdmin:       u.IsSuperAdmin,
-		MustChangePassword: u.MustChangePassword,
-	}, true
+	return authmw.AuthenticateBasicPassword(r.Context(), authmw.Deps{Users: h.users}, login, pw)
 }
 
 // VerifyBearer is the middleware for /v2/<name>/... routes. It parses the

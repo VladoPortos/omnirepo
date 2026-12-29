@@ -87,10 +87,10 @@ See the **[Dependencies, versions, and licenses](#dependencies-versions-and-lice
 
 ### Docker (recommended)
 
-Download the [Linux amd64 Docker image](https://github.com/VladoPortos/omnirepo/releases/tag/v1.2.0) without a registry account. For an offline install, transfer the archive and checksum to the destination host before checking and loading the image.
+Download the [Linux amd64 Docker image](https://github.com/VladoPortos/omnirepo/releases/tag/v1.2.1) without a registry account. For an offline install, transfer the archive and checksum to the destination host before checking and loading the image.
 
 ```bash
-base=https://github.com/VladoPortos/omnirepo/releases/download/v1.2.0
+base=https://github.com/VladoPortos/omnirepo/releases/download/v1.2.1
 curl -fLO "$base/omnirepo-linux-amd64.tar.gz"
 curl -fLO "$base/omnirepo-linux-amd64.tar.gz.sha256"
 sha256sum -c omnirepo-linux-amd64.tar.gz.sha256 &&
@@ -98,13 +98,13 @@ sha256sum -c omnirepo-linux-amd64.tar.gz.sha256 &&
 docker run -d --name omnirepo \
   -p 8080:8080 -p 8443:8443 \
   -v omnirepo-data:/var/lib/omnirepo \
-  omnirepo:1.2.0
+  omnirepo:1.2.1
 ```
 
 Open [the setup page](https://localhost:8443/setup) on the Docker host. The initial certificate is self-signed. Create the first administrator, or use the account provisioned by your bootstrap file.
 
 - **Storage** — Keep the named volume when upgrading. If you prefer a bind mount, the container runs as UID 1000. Prepare a new directory with `sudo install -d -o 1000 -g 1000 -m 0750 /srv/omnirepo` before mounting it at `/var/lib/omnirepo`.
-- **Registry** — With package access, use `docker pull ghcr.io/vladoportos/omnirepo:1.2.0` and substitute that full image name in the run command. The `1.2` and `latest` aliases track stable releases. If GHCR denies access, use the public archive above.
+- **Registry** — With package access, use `docker pull ghcr.io/vladoportos/omnirepo:1.2.1` and substitute that full image name in the run command. The `1.2` and `latest` aliases track stable releases. If GHCR denies access, use the public archive above.
 - **Local builds** — `make docker` creates `omnirepo:dev` and embeds the Git version in the binary.
 
 On first boot, OmniRepo:
@@ -823,7 +823,7 @@ REST API or on-disk layout bump the major version.
 Public releases (GitHub Releases, `v<major>.<minor>.<patch>` tags; each tag
 builds and pushes `ghcr.io/vladoportos/omnirepo`):
 
-- **v1.2.0** (2026-12-30) — public Docker downloads, searchable findings and platform-specific scan reports.
+- **v1.2.1** (2026-12-30) — public Docker downloads, searchable findings and platform-specific scan reports.
 - **v1.1.1** (2026-09-07) — fixes for publication, mirrors, scans and repository access.
 - **v1.1.0** (2026-06-10) — Go module, npm and Maven repositories and S3 audit events.
 - **v1.0.1** (2026-06-09) — security and robustness fixes: S3
